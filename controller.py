@@ -131,6 +131,10 @@ REPLY_FLAGS = {
         "The final reply reads like a hand-over note (what was done, what is "
         "left), not the requested result. Ask the agent to finish and deliver."
     ),
+    "stalled": (
+        "The run made no progress for a long time and automatic recovery did "
+        "not revive it; interrupt it with message_agent or cancel it."
+    ),
     "compaction_loop": (
         "The run compacted its history repeatedly within a few steps, so "
         "little context was freed each time; check compaction_model in "
@@ -236,6 +240,9 @@ _HTTP_TOO_MANY_REQUESTS = 429
 # not pass by waiting and are never retried.
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 529})
 _RETRYABLE_ERROR_TYPES = frozenset({"provider.rate-limit"})
+# Not a provider error, but the same cure: the summariser's next attempt
+# usually fits OpenCode's template.
+_RETRYABLE_TURN_ERRORS = frozenset({"compaction.failed"})
 _RETRYABLE_MESSAGES = ("failed to execute statement",)
 # Error types and wording that mean "this will not clear by itself".
 _NON_RETRYABLE_TYPE_MARKERS = (
@@ -271,6 +278,17 @@ _RETRY_MAX_DELAY_S = 300.0
 _RETRY_TOTAL_WAIT_S = 600.0
 _RETRY_JITTER_S = (0.2, 1.5)
 _MAX_RETRY_HISTORY = 12
+# A provider stream can stop sending without closing, leaving the turn busy
+# for ever; interrupting and resending resumes it. Only this many times per
+# run, after this many quiet minutes by default (0 turns it off).
+_STALL_RECOVERY_LIMIT = 2
+DEFAULT_STALL_MINUTES = 15
+MAX_STALL_MINUTES = 240
+_STALL_PROMPT = (
+    "Your previous response stopped partway through, most likely a dropped "
+    "connection to the model provider; nothing was rolled back. Continue the "
+    "task from where you left off."
+)
 _RETRY_CONTINUATION_PROMPT = (
     "Your previous request stopped on a temporary provider error; nothing was "
     "rolled back. Continue from where you stopped."
@@ -404,6 +422,7 @@ class _TurnError:
             return False
         return (
             self.error_type in _RETRYABLE_ERROR_TYPES
+            or self.error_type in _RETRYABLE_TURN_ERRORS
             or self.status in _RETRYABLE_STATUSES
             or any(marker in text for marker in _RETRYABLE_MESSAGES)
         )
@@ -1015,9 +1034,37 @@ def _model_ref(raw: object) -> str | None:
     return base
 
 
+def _progress_signature(messages: list[dict[str, Any]]) -> tuple[object, ...]:
+    """Summarise the newest message so any growth, reasoning included, shows."""
+    if not messages:
+        return ()
+    newest = messages[-1]
+    parts = _as_list(newest.get("content"))
+    size = 0
+    for raw_part in parts:
+        text = _as_dict(raw_part).get("text")
+        if isinstance(text, str):
+            size += len(text)
+    return (len(messages), newest.get("id"), newest.get("type"), len(parts), size)
+
+
+def _latest_tool_running(tool_states: dict[str, str]) -> bool:
+    """Whether a tool of the newest assistant message is still executing."""
+    if not tool_states:
+        return False
+    newest = max(key.partition(":")[0] for key in tool_states)
+    return any(
+        state == "running"
+        for key, state in tool_states.items()
+        if key.partition(":")[0] == newest
+    )
+
+
 def _run_flags(run: RunState) -> list[str]:
     """Problems worth a caller's attention that the run's status does not show."""
     flags: list[str] = []
+    if run.stalled and run.phase in _LIVE_PHASES:
+        flags.append("stalled")
     if run.compaction_loop:
         flags.append("compaction_loop")
     if run.reply_flag is not None and run.phase == "completed":
@@ -1226,6 +1273,15 @@ class RunState:
     compaction_loop: bool = False
     # A problem with the latest finished reply: see REPLY_FLAGS.
     reply_flag: str | None = None
+    # Automatic interrupt-and-resend recoveries of a frozen stream.
+    stall_recoveries: int = 0
+    stall_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    # Not persisted: quiet past the threshold with recoveries used up.
+    stalled: bool = field(default=False, repr=False)
+    # Not persisted: the newest message's shape at the last poll, and when it
+    # last changed. Reasoning counts as progress, though it is not output.
+    progress_signature: tuple[object, ...] = field(default=(), repr=False)
+    last_progress_at: float = field(default_factory=time.time, repr=False)
     retry_task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Not persisted: monitor polls a newly completed run still owes, and
     # finished-turn polls that could not read the messages.
@@ -1296,6 +1352,7 @@ class OpenCodeController:
         self.default_run_limit = max_concurrent_runs
         self.max_concurrent_runs = max_concurrent_runs
         self.compaction_model = COMPACTION_SESSION
+        self.stall_minutes = DEFAULT_STALL_MINUTES
         # The setting the running OpenCode server was started with.
         self._backend_compaction_model: str | None = None
         # Set when a compaction was written by another model than expected.
@@ -1394,6 +1451,7 @@ class OpenCodeController:
                 "compaction_steps": run.compaction_steps,
                 "compaction_loop": run.compaction_loop,
                 "reply_flag": run.reply_flag,
+                "stall_recoveries": run.stall_recoveries,
                 "usage_sessions": run.usage_sessions,
                 "pending_permissions": {
                     pid: {
@@ -1544,6 +1602,7 @@ class OpenCodeController:
                     compaction_steps=_saved_steps(payload.get("compaction_steps")),
                     compaction_loop=payload.get("compaction_loop") is True,
                     reply_flag=_saved_flag(payload.get("reply_flag")),
+                    stall_recoveries=_saved_count(payload.get("stall_recoveries")),
                     usage_sessions=_saved_usage_sessions(payload),
                     pending_permissions={
                         key: cast("dict[str, Any]", value)
@@ -2570,6 +2629,9 @@ class OpenCodeController:
         limit = saved.get("max_concurrent_runs")
         if type(limit) is int and 1 <= limit <= MAX_RUN_LIMIT:
             self.max_concurrent_runs = limit
+        stall = saved.get("stall_minutes")
+        if type(stall) is int and 0 <= stall <= MAX_STALL_MINUTES:
+            self.stall_minutes = stall
         compaction = saved.get("compaction_model")
         if isinstance(compaction, str) and self._usable_compaction_model(compaction):
             self.compaction_model = compaction
@@ -2613,6 +2675,7 @@ class OpenCodeController:
             "max_run_limit": MAX_RUN_LIMIT,
             "occupied": sum(r.phase in _OCCUPYING_PHASES for r in self._runs.values()),
             "compaction_model": self.compaction_model,
+            "stall_minutes": self.stall_minutes,
         }
         if self.compaction_mismatch is not None:
             settings["compaction_warning"] = self.compaction_mismatch
@@ -2671,6 +2734,22 @@ class OpenCodeController:
         self.compaction_model = choice
         if changed:
             self._publish_state_change()
+        return {"ok": True, "changed": changed, **self.service_settings()}
+
+    async def set_stall_minutes(self, value: object) -> dict[str, Any]:
+        """Set how long a busy run may stay silent before it is resumed (0: never)."""
+        if type(value) is not int or not 0 <= value <= MAX_STALL_MINUTES:
+            return {
+                "ok": False,
+                "error": f"stall_minutes must be a whole number from 0 to "
+                f"{MAX_STALL_MINUTES}",
+            }
+        try:
+            await self._save_service_settings(stall_minutes=value)
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"could not save the setting: {exc}"}
+        changed = value != self.stall_minutes
+        self.stall_minutes = value
         return {"ok": True, "changed": changed, **self.service_settings()}
 
     async def _try_catalogue(self) -> dict[str, frozenset[str]] | None:
@@ -3740,6 +3819,17 @@ class OpenCodeController:
                 next_phase = "running"
 
             if messages_ok:
+                signature = _progress_signature(messages)
+                if signature != run.progress_signature:
+                    run.progress_signature = signature
+                    run.last_progress_at = time.time()
+            if next_phase == "running":
+                if self._check_stall(run, active=is_active):
+                    changed = True
+            elif run.stalled:
+                run.stalled = False
+                changed = True
+            if messages_ok:
                 run.unread_completions = 0
                 if next_phase == "completed":
                     flag = _reply_flag(_final_reply(messages))
@@ -3778,6 +3868,64 @@ class OpenCodeController:
                 self._notify(run)
 
     # -- recovery from transient provider errors --------------------------
+
+    def _check_stall(self, run: RunState, *, active: bool) -> bool:
+        """Resume a busy turn whose provider stream went quiet; True if changed.
+
+        Called under the run's control lock. A tool still executing, working
+        subagents or background jobs, and pending questions are not stalls.
+        """
+        was = run.stalled
+        run.stalled = False
+        if (
+            self.stall_minutes <= 0
+            or not active
+            or run.cancel_requested
+            or run.retry_due_at is not None
+            or run.pending_permissions
+            or run.pending_inputs
+            or run.background_jobs_pending
+            or any(info["status"] == "running" for info in run.child_info.values())
+            or _latest_tool_running(run.tool_states)
+        ):
+            return was
+        last = run.activity[-1].get("at") if run.activity else run.created_at
+        recorded = float(last) if _finite_number(last) else run.created_at
+        quiet = time.time() - max(recorded, run.last_progress_at)
+        if quiet < self.stall_minutes * 60:
+            return was
+        if run.stall_recoveries >= _STALL_RECOVERY_LIMIT:
+            run.stalled = True
+            return not was
+        if run.stall_task is not None and not run.stall_task.done():
+            return was
+        run.stall_recoveries += 1
+        self._record(
+            run,
+            "stall.recovering",
+            {"quiet_s": round(quiet), "attempt": run.stall_recoveries},
+        )
+        run.stall_task = asyncio.create_task(
+            self._recover_stall(run), name=f"subagents-stall-{run.run_id}"
+        )
+        return True
+
+    async def _recover_stall(self, run: RunState) -> None:
+        """Interrupt the frozen turn and ask the agent to carry on."""
+        try:
+            result = await self._message_serial(run.run_id, _STALL_PROMPT, "interrupt")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - recovery must not crash the poll
+            result = {"ok": False, "error": _describe_error(exc)}
+        async with run.control_lock:
+            if result.get("ok") is True:
+                self._record(run, "stall.resumed", {"attempt": run.stall_recoveries})
+            else:
+                self._record(
+                    run, "stall.recovery_failed", {"error": str(result.get("error"))}
+                )
+            self._notify(run)
 
     def _observe_compaction(self, run: RunState, message: dict[str, Any]) -> None:
         """Count a finished compaction and check who wrote its summary."""
@@ -6028,7 +6176,12 @@ class OpenCodeController:
             for run in self._runs.values():
                 tasks.extend(
                     cast("asyncio.Task[Any]", task)
-                    for task in (run.poll_task, run.reconcile_task, run.retry_task)
+                    for task in (
+                        run.poll_task,
+                        run.reconcile_task,
+                        run.retry_task,
+                        run.stall_task,
+                    )
                     if task is not None and not task.done()
                 )
             for task in tasks:

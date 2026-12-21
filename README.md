@@ -180,6 +180,17 @@ below); `130` interrupted locally. A stall
 is a lack of observable progress, and stopping the waiter does not stop
 the run.
 
+### Frozen streams and failed compactions
+
+A provider stream sometimes stops sending without closing, leaving a turn
+busy for ever. When a busy run shows no progress (no new message, text,
+reasoning or tool step) for `stall_minutes` (default 15; set with
+`configure_service`, 0 turns it off), and no tool, subagent or background job
+is still working, the service interrupts the turn and asks the agent to carry
+on, at most twice per run. A run still silent after that is flagged
+`stalled`. A turn that fails with `compaction.failed` is retried like a
+passing provider error.
+
 ### Results that need a second look
 
 A run can finish as `completed` without delivering what was asked. Its

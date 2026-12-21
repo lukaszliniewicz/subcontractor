@@ -1234,6 +1234,7 @@ async def set_agent_subagents(run_id: str, subagents: str) -> str:
 async def configure_service(
     max_concurrent_runs: int | None = None,
     compaction_model: str | None = None,
+    stall_minutes: int | None = None,
 ) -> str:
     """Read or change service settings; omit every argument to read them.
 
@@ -1249,6 +1250,11 @@ async def configure_service(
     compact again and again. Applies from the next service restart, and only
     to this service's OpenCode server.
 
+    ``stall_minutes`` (default 15, 0 turns it off): a busy run that shows no
+    progress for this long, with no tool, subagent or background job still
+    working, is interrupted and asked to continue, at most twice; a run still
+    silent after that is flagged ``stalled``.
+
     Settings are saved and outlast restarts.
     """
     operations = _operations()
@@ -1257,6 +1263,8 @@ async def configure_service(
         result = await operations.set_run_limit(max_concurrent_runs)
     if result.get("ok") and compaction_model is not None:
         result = await operations.set_compaction_model(compaction_model)
+    if result.get("ok") and stall_minutes is not None:
+        result = await operations.set_stall_minutes(stall_minutes)
     if result.get("ok"):
         result = {**result, **controller.service_settings()}
     return json.dumps(result)
