@@ -1,0 +1,48 @@
+[project]
+name = "subcontractor"
+version = "0.8.0"
+description = "MCP server that hands work to coding agents (OpenCode for now) and supervises them"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28,<1",
+    "mcp>=2.2,<3",
+    "starlette>=1.6,<2",
+    "uvicorn>=0.52,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["ALL"]
+# COM812 conflicts with the formatter; CPY001 assumes per-file copyright headers.
+# This repository does not use per-file copyright headers; avoid inventing them.
+ignore = ["COM812", "CPY001"]
+
+[tool.ruff.lint.per-file-ignores]
+"controller.py" = ["ASYNC109", "C901", "D102", "D107", "E501", "EM101", "EM102", "PLR0911", "PLR0912", "PLR0915", "S101", "SIM105", "TC003", "TRY003", "TRY004", "FURB171"]
+"tests/**/*.py" = ["D100", "D103", "PLR2004", "S101", "S108", "SLF001"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.basedpyright]
+typeCheckingMode = "strict"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17,<0.18",
+    "pip-audit>=2.10,<3",
+    "basedpyright>=1.40.1",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

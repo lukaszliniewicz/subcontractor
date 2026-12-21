@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Subcontractor</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header class="mast">
+  <img class="mark" src="/static/favicon.svg" alt="" width="18" height="18">
+  <span class="brand">Subcontractor</span>
+  <span class="deploy" id="deployment" title="Deployment (state directory)"></span>
+  <span class="version" id="version"></span>
+  <span class="conn" id="connection" data-state="connecting" role="status">Connecting…</span>
+</header>
+
+<section class="gauges" id="gauges" aria-label="Service status"></section>
+
+<section class="usage" id="usage" aria-label="Token usage" hidden></section>
+
+<main class="board">
+  <section class="runs" aria-label="Runs">
+    <div class="runs-tools">
+      <input type="search" id="filter" placeholder="Filter by agent, model, path or ID" aria-label="Filter runs" autocomplete="off" spellcheck="false">
+    </div>
+    <div id="run-groups"></div>
+  </section>
+
+  <section class="detail" id="detail" aria-label="Run detail">
+    <p class="empty">Select a run to see its activity, questions, permissions and output.</p>
+  </section>
+</main>
+
+<dialog class="sheet" id="limit-dialog" aria-labelledby="limit-title">
+  <form id="limit-form" novalidate>
+    <h2 id="limit-title">Concurrent runs</h2>
+    <p class="sheet-note">How many runs may be active at once. Lowering it stops nothing: running agents carry on, and new launches are refused until enough of them finish.</p>
+    <label class="sheet-field" for="limit-input">Limit</label>
+    <input class="input-line input-number" type="number" id="limit-input" min="1" step="1" inputmode="numeric" required>
+    <p class="sheet-note" id="limit-hint"></p>
+    <p class="sheet-status" id="limit-status" role="status"></p>
+    <div class="sheet-actions">
+      <button type="button" class="button" id="limit-cancel">Cancel</button>
+      <button type="submit" class="button primary" id="limit-save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<noscript><p class="noscript">This dashboard needs JavaScript.</p></noscript>
+</body>
+</html>

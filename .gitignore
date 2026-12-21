@@ -1,0 +1,13 @@
+.venv/
+.venv
+.venv-incomplete/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.basedpyright/
+.serena/
+.env
+.env.*
+!.env.example
+.DS_Store

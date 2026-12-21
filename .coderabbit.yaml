@@ -1,0 +1,6 @@
+# CodeRabbit review settings: https://docs.coderabbit.ai/reference/configuration
+language: en-GB
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
