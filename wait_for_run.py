@@ -35,6 +35,9 @@ STATUS_EXIT_CODES = {
 }
 STALE_EXIT_CODE = 3
 CLIENT_ERROR_EXIT_CODE = 4
+# Completed, but the snapshot flags a problem (an empty or hand-over reply,
+# a compaction loop): the result needs a look before it is used.
+FLAGGED_EXIT_CODE = 5
 INTERRUPTED_EXIT_CODE = 130
 
 
@@ -59,6 +62,14 @@ def _snapshot_payload(response: CallToolResult) -> dict[str, Any]:
         message = "wait_agent did not return a JSON object"
         raise TypeError(message)
     return cast("dict[str, Any]", payload)
+
+
+def _exit_code(snapshot: dict[str, Any]) -> int | None:
+    """The exit code for a run that has stopped or needs attention, else None."""
+    status = snapshot.get("status")
+    if status == "completed" and snapshot.get("flags"):
+        return FLAGGED_EXIT_CODE
+    return STATUS_EXIT_CODES.get(status) if isinstance(status, str) else None
 
 
 async def _wait(
@@ -88,8 +99,9 @@ async def _wait(
         if not isinstance(next_cursor, int) or next_cursor < cursor:
             message = "wait_agent returned an invalid activity cursor"
             raise ValueError(message)
-        if status in STATUS_EXIT_CODES:
-            return STATUS_EXIT_CODES[status], snapshot
+        code = _exit_code(snapshot)
+        if code is not None:
+            return code, snapshot
         if snapshot.get("wait_reason") == "service_closing":
             return CLIENT_ERROR_EXIT_CODE, snapshot
         if status != "running":

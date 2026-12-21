@@ -179,3 +179,84 @@ async def test_a_summary_by_another_model_is_reported(tmp_path: Path) -> None:
     await controller._poll(run)
     warning = controller.service_settings()["compaction_warning"]
     assert "openai/gpt-6.1-terra#xhigh" in warning
+
+
+@pytest.mark.parametrize(
+    ("reply", "flag"),
+    [
+        ("", "empty_reply"),
+        ("   \n", "empty_reply"),
+        ("All three bugs are fixed; tests pass.", None),
+        (
+            "## What I did\n- read files\n\n## What is left\n- the report\n",
+            "handoff_reply",
+        ),
+        ("**What I did:**\n- a\n**What remains:**\n- b", "handoff_reply"),
+        (
+            "## Objective\n- x\n## Work State\n### Completed\n- y\n## Next Move\n1. z",
+            "handoff_reply",
+        ),
+        ("## Findings\n- one\n## Next steps\n- fix it", None),
+    ],
+)
+def test_finished_replies_are_classified(reply: str, flag: str | None) -> None:
+    """Empty and hand-over replies are flagged; ordinary reports are not."""
+    assert controller_module._reply_flag(reply) == flag
+
+
+def test_the_final_reply_is_the_text_after_the_last_user_message() -> None:
+    """Only a finished turn has a final reply."""
+    messages: list[dict[str, Any]] = [
+        {"type": "user", "content": []},
+        {"type": "assistant", "content": [{"type": "text", "text": "old"}]},
+        {"type": "user", "content": []},
+        {"type": "assistant", "content": [{"type": "tool-call"}]},
+        {"type": "assistant", "content": [{"type": "text", "text": "new"}]},
+    ]
+    assert controller_module._final_reply(messages) is None
+    messages.append({"type": "idle", "outcome": "succeeded"})
+    assert controller_module._final_reply(messages) == "new"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_final_reply_is_flagged_on_completion(tmp_path: Path) -> None:
+    """A run that ends a turn with no text completes, flagged."""
+    controller = _controller(tmp_path)
+    run = RunState("run_e", "ses_e", tmp_path, "build")
+    controller._runs[run.run_id] = run
+    controller._refresh_children = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    async def request(method: str, url: str, **kwargs: Any) -> FakeResponse:  # noqa: ANN401
+        del method, kwargs
+        if url.endswith("/message"):
+            messages: list[dict[str, Any]] = [
+                {"id": "msg_3", "type": "idle", "outcome": "succeeded"},
+                {"id": "msg_2", "type": "assistant", "content": []},
+                {"id": "msg_1", "type": "user", "content": []},
+            ]
+            return FakeResponse({"data": messages, "cursor": {"next": None}})
+        return default_response(url)
+
+    controller._request = request  # type: ignore[method-assign]
+    await controller._poll(run)
+    snapshot = controller.get(run.run_id)
+    assert snapshot["status"] == "completed"
+    assert [flag["code"] for flag in snapshot["flags"]] == ["empty_reply"]
+    assert controller.observe()["runs"][0]["flags"] == ["empty_reply"]
+
+
+def test_three_quick_compactions_are_a_loop(tmp_path: Path) -> None:
+    """Compactions far apart are normal; three close together are a loop."""
+    controller = _controller(tmp_path)
+    run = RunState("run_l", "ses_l", tmp_path, "build")
+    done = {"status": "completed", "model": None}
+    for steps in (10, 200, 400):
+        run.assistant_steps = steps
+        controller._observe_compaction(run, done)
+    assert run.compaction_loop is False
+    for steps in (420, 440):
+        run.assistant_steps = steps
+        controller._observe_compaction(run, done)
+    assert run.compaction_loop is True
+    assert run.compactions == 5
+    assert "compaction_loop" in controller_module._run_flags(run)

@@ -97,3 +97,29 @@ def test_waiter_rejects_a_non_snapshot_payload() -> None:
     response = CallToolResult(content=[TextContent(type="text", text="[]")])
     with pytest.raises(TypeError, match="did not return a JSON object"):
         wait_for_run._snapshot_payload(response)
+
+
+@pytest.mark.asyncio
+async def test_waiter_marks_a_flagged_completion() -> None:
+    """A completed run with flags exits 5, so the caller looks at it."""
+    flagged = CallToolResult(
+        content=[
+            TextContent(
+                type="text",
+                text=json.dumps(
+                    {
+                        "status": "completed",
+                        "cursor": 3,
+                        "run_id": "run_a",
+                        "flags": [{"code": "empty_reply", "detail": "x"}],
+                    }
+                ),
+            )
+        ]
+    )
+    client = cast(
+        "Client", Mock(spec=Client, call_tool=AsyncMock(return_value=flagged))
+    )
+    code, result = await wait_for_run._wait(client, "run_a", wait_s=5, stall_s=60)
+    assert code == wait_for_run.FLAGGED_EXIT_CODE == 5
+    assert result["flags"][0]["code"] == "empty_reply"

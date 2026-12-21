@@ -94,6 +94,49 @@ _SERVICE_SETTINGS_KEY = "service"
 # model), "opencode" (whatever OpenCode's configuration says) or a model ID.
 COMPACTION_SESSION = "session"
 _MAX_COMPACTION_IDS = 64
+# Three compactions within this many assistant steps is a compaction loop:
+# each pass freed too little of the context window to make progress.
+_COMPACTION_LOOP_STEPS = 60
+_COMPACTION_LOOP_COUNT = 3
+# Headings of OpenCode's compaction summary template, and of the hand-over
+# notes models write when they lose the thread after a compaction. A final
+# reply made of these is a note to a successor, not the deliverable.
+_TEMPLATE_HEADINGS = (
+    "objective",
+    "requirements",
+    "decisions",
+    "work state",
+    "next move",
+    "relevant files",
+    "important context",
+)
+_HANDOFF_HEADINGS = (
+    "what i did",
+    "what i have done",
+    "what is left",
+    "what's left",
+    "what remains",
+    "what to do next",
+    "remaining work",
+)
+_HEADING_LINE = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*\*|__)?\s*([A-Za-z' ]{3,40}?)\s*:?\s*(?:\*\*|__)?\s*:?\s*$"
+)
+REPLY_FLAGS = {
+    "empty_reply": (
+        "The final reply has no text. The agent may have stopped after a "
+        "compaction; ask it for its report with message_agent."
+    ),
+    "handoff_reply": (
+        "The final reply reads like a hand-over note (what was done, what is "
+        "left), not the requested result. Ask the agent to finish and deliver."
+    ),
+    "compaction_loop": (
+        "The run compacted its history repeatedly within a few steps, so "
+        "little context was freed each time; check compaction_model in "
+        "configure_service."
+    ),
+}
 _MAX_ID_CHARS = 128
 COMPACTION_OPENCODE = "opencode"
 # OpenCode summarises a session's history with the compaction agent's model
@@ -972,6 +1015,64 @@ def _model_ref(raw: object) -> str | None:
     return base
 
 
+def _run_flags(run: RunState) -> list[str]:
+    """Problems worth a caller's attention that the run's status does not show."""
+    flags: list[str] = []
+    if run.compaction_loop:
+        flags.append("compaction_loop")
+    if run.reply_flag is not None and run.phase == "completed":
+        flags.append(run.reply_flag)
+    return flags
+
+
+def _final_reply(messages: list[dict[str, Any]]) -> str | None:
+    """The assistant text after the latest user message; None if no turn ended."""
+    last_user = max(
+        (index for index, item in enumerate(messages) if item.get("type") == "user"),
+        default=-1,
+    )
+    tail = messages[last_user + 1 :]
+    if not any(item.get("type") == "idle" for item in tail):
+        return None
+    parts: list[str] = []
+    for item in tail:
+        if item.get("type") != "assistant":
+            continue
+        for raw_part in _as_list(item.get("content")):
+            part = _as_dict(raw_part)
+            text = part.get("text")
+            if part.get("type") == "text" and isinstance(text, str):
+                parts.append(text)
+    return "".join(parts)
+
+
+def _reply_flag(reply: str | None) -> str | None:
+    """Classify a finished turn's reply: empty, a hand-over note, or fine."""
+    if reply is None:
+        return None
+    if not reply.strip():
+        return "empty_reply"
+    headings: set[str] = set()
+    for line in reply.splitlines():
+        match = _HEADING_LINE.match(line)
+        if match:
+            headings.add(match.group(1).strip().lower())
+    template = sum(heading in headings for heading in _TEMPLATE_HEADINGS)
+    handoff = sum(heading in headings for heading in _HANDOFF_HEADINGS)
+    if template >= 3 or handoff >= 2:  # noqa: PLR2004 - documented thresholds
+        return "handoff_reply"
+    return None
+
+
+def _saved_flag(value: object) -> str | None:
+    return value if isinstance(value, str) and value in REPLY_FLAGS else None
+
+
+def _saved_steps(value: object) -> list[int]:
+    items = cast("list[object]", value) if isinstance(value, list) else []
+    return [item for item in items if type(item) is int and item >= 0][-8:]
+
+
 def _saved_ids(value: object) -> set[str]:
     """Saved message IDs, ignoring anything that is not a short string."""
     items = cast("list[object]", value) if isinstance(value, list) else []
@@ -1119,6 +1220,12 @@ class RunState:
     # Compaction messages already counted: one is seen while it runs and
     # again once finished, and after a restart.
     compaction_ids: set[str] = field(default_factory=set[str], repr=False)
+    # Assistant messages seen, and the step count at recent compactions.
+    assistant_steps: int = 0
+    compaction_steps: list[int] = field(default_factory=list[int])
+    compaction_loop: bool = False
+    # A problem with the latest finished reply: see REPLY_FLAGS.
+    reply_flag: str | None = None
     retry_task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Not persisted: monitor polls a newly completed run still owes, and
     # finished-turn polls that could not read the messages.
@@ -1283,6 +1390,10 @@ class OpenCodeController:
                 "retry_history": run.retry_history,
                 "compactions": run.compactions,
                 "compaction_ids": sorted(run.compaction_ids)[-_MAX_COMPACTION_IDS:],
+                "assistant_steps": run.assistant_steps,
+                "compaction_steps": run.compaction_steps,
+                "compaction_loop": run.compaction_loop,
+                "reply_flag": run.reply_flag,
                 "usage_sessions": run.usage_sessions,
                 "pending_permissions": {
                     pid: {
@@ -1429,6 +1540,10 @@ class OpenCodeController:
                     **_saved_retry_state(payload),
                     compactions=_saved_count(payload.get("compactions")),
                     compaction_ids=_saved_ids(payload.get("compaction_ids")),
+                    assistant_steps=_saved_count(payload.get("assistant_steps")),
+                    compaction_steps=_saved_steps(payload.get("compaction_steps")),
+                    compaction_loop=payload.get("compaction_loop") is True,
+                    reply_flag=_saved_flag(payload.get("reply_flag")),
                     usage_sessions=_saved_usage_sessions(payload),
                     pending_permissions={
                         key: cast("dict[str, Any]", value)
@@ -2114,6 +2229,8 @@ class OpenCodeController:
             last_activity_at=last_activity_at,
             output_chars=run.output_base + len(run.result),
             retry_due_at=run.retry_due_at,
+            flags=_run_flags(run),
+            compactions=run.compactions,
             usage=run_sums(
                 [
                     (tuple(int(v) for v in reading[1:6]), float(reading[6]))
@@ -3446,6 +3563,8 @@ class OpenCodeController:
                 ):
                     fresh_idle_for_dispatch = True
                 if message_type == "assistant":
+                    if is_new:
+                        run.assistant_steps += 1
                     for tool_event in _tool_events_from_message(message):
                         call_id = tool_event.get("call_id")
                         if not isinstance(call_id, str):
@@ -3622,6 +3741,13 @@ class OpenCodeController:
 
             if messages_ok:
                 run.unread_completions = 0
+                if next_phase == "completed":
+                    flag = _reply_flag(_final_reply(messages))
+                    if flag != run.reply_flag:
+                        run.reply_flag = flag
+                        if flag is not None:
+                            self._record(run, "reply.flagged", {"flag": flag})
+                        changed = True
             if next_phase != run.phase:
                 if next_phase == "completed":
                     run.settle_polls = _COMPLETION_SETTLE_POLLS
@@ -3659,6 +3785,22 @@ class OpenCodeController:
         written_by = _model_ref(message.get("model"))
         if status == "completed":
             run.compactions += 1
+            run.compaction_steps = [*run.compaction_steps, run.assistant_steps][-8:]
+            recent = run.compaction_steps[-_COMPACTION_LOOP_COUNT:]
+            if (
+                not run.compaction_loop
+                and len(recent) == _COMPACTION_LOOP_COUNT
+                and recent[-1] - recent[0] <= _COMPACTION_LOOP_STEPS
+            ):
+                run.compaction_loop = True
+                self._record(
+                    run,
+                    "compaction.loop",
+                    {
+                        "compactions": run.compactions,
+                        "within_steps": recent[-1] - recent[0],
+                    },
+                )
         self._record(
             run,
             "compaction",
@@ -4267,6 +4409,12 @@ class OpenCodeController:
             payload["child_status"] = dict(sorted(counts.items()))
         if run.subagents != "inherit":
             payload["subagents"] = subagents_payload(run.subagents)
+        if run.compactions:
+            payload["compactions"] = run.compactions
+        if flags := _run_flags(run):
+            payload["flags"] = [
+                {"code": code, "detail": REPLY_FLAGS[code]} for code in flags
+            ]
         if run.phase not in _LIVE_PHASES:
             payload["workspace_quiescence"] = "unverified"
         if run.background_jobs_pending is not None:

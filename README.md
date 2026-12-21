@@ -175,9 +175,27 @@ the retained output in that final result. Exit codes: `0` completed;
 `1` failed, cancelled or interrupted; `2` requires attention
 (permission, input or unconfirmed
 cancellation); `3` the waiter timed out or saw no progress for `--stall`
-seconds; `4` client or protocol error; `130` interrupted locally. A stall
+seconds; `4` client or protocol error; `5` completed but flagged (see
+below); `130` interrupted locally. A stall
 is a lack of observable progress, and stopping the waiter does not stop
 the run.
+
+### Results that need a second look
+
+A run can finish as `completed` without delivering what was asked. Its
+snapshot then carries `flags`, each with a `code` and a `detail` saying what
+to do:
+
+- `empty_reply`: the final turn ended with no text, typically right after a
+  compaction. Ask the agent for its report with `message_agent`.
+- `handoff_reply`: the final reply is a hand-over note (what was done, what
+  is left) instead of the result, the pattern of a model that lost the thread
+  after a compaction. Ask it to finish and deliver.
+- `compaction_loop`: three compactions within 60 assistant steps, so each
+  freed too little of the context window (see [Compaction](#compaction)).
+
+The snapshot also counts the root session's `compactions`, the dashboard
+shows flags on the run, and `wait_for_run.py` exits with `5`.
 
 ## Durable runs and restart semantics
 
