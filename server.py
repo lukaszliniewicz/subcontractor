@@ -670,6 +670,7 @@ async def doctor() -> str:
             "home": str(Path.home()),
             "allowed_roots": [str(root) for root in ALLOWED_ROOTS],
             "max_concurrent_runs": controller.max_concurrent_runs,
+            "service": controller.service_settings(),
             "monitoring": controller.monitoring,
             "monitor_interval_s": controller.monitor_interval_s,
             "default_wait_s": DEFAULT_WAIT_S,
@@ -1230,17 +1231,35 @@ async def set_agent_subagents(run_id: str, subagents: str) -> str:
 
 
 @mcp.tool()
-async def configure_service(max_concurrent_runs: int | None = None) -> str:
+async def configure_service(
+    max_concurrent_runs: int | None = None,
+    compaction_model: str | None = None,
+) -> str:
     """Read or change service settings; omit every argument to read them.
 
     ``max_concurrent_runs`` limits how many runs may be active at once (1 to
-    500). It is saved and outlasts restarts. Lowering it stops no run: new
-    launches are refused until enough runs finish. The dashboard changes the
-    same setting.
+    500). Lowering it stops no run: new launches are refused until enough
+    runs finish. The dashboard changes the same setting.
+
+    ``compaction_model`` chooses who writes a run's summary when OpenCode
+    compacts its history: ``session`` (default) uses the run's own model,
+    which always fits its history; ``opencode`` keeps OpenCode's own
+    configuration; a model ID uses that model for every run. A compaction
+    model with a smaller context window than the run's model makes runs
+    compact again and again. Applies from the next service restart, and only
+    to this service's OpenCode server.
+
+    Settings are saved and outlast restarts.
     """
-    if max_concurrent_runs is None:
-        return json.dumps({"ok": True, **controller.service_settings()})
-    return json.dumps(await _operations().set_run_limit(max_concurrent_runs))
+    operations = _operations()
+    result: dict[str, Any] = {"ok": True}
+    if max_concurrent_runs is not None:
+        result = await operations.set_run_limit(max_concurrent_runs)
+    if result.get("ok") and compaction_model is not None:
+        result = await operations.set_compaction_model(compaction_model)
+    if result.get("ok"):
+        result = {**result, **controller.service_settings()}
+    return json.dumps(result)
 
 
 @mcp.tool()

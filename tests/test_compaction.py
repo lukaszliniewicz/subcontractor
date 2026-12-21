@@ -1,0 +1,181 @@
+# pyright: reportPrivateUsage=false
+"""Which model writes compaction summaries, and how compactions are counted."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+import controller as controller_module
+from controller import (
+    COMPACTION_OPENCODE,
+    COMPACTION_SESSION,
+    OpenCodeController,
+    RunState,
+    _backend_environment,
+)
+from tests.test_review_regressions import FakeResponse, default_response
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+SENTINEL = controller_module._SESSION_MODEL_SENTINEL
+
+
+def _controller(tmp_path: Path) -> OpenCodeController:
+    return OpenCodeController(
+        "opencode",
+        "opencode-go/deepseek-v4.1-flash#max",
+        state_path=tmp_path / "state" / "runs.db",
+        allowed_models=["opencode-go/deepseek-v4.1-flash#max", "vendor/big-window"],
+    )
+
+
+def test_runs_compact_with_their_own_model_by_default(tmp_path: Path) -> None:
+    """The service's OpenCode gets the sentinel unless told otherwise."""
+    controller = _controller(tmp_path)
+    assert controller.compaction_model == COMPACTION_SESSION
+    assert controller._backend_config() == {
+        "agents": {"compaction": {"model": SENTINEL}}
+    }
+    controller.compaction_model = COMPACTION_OPENCODE
+    assert controller._backend_config() is None
+    controller.compaction_model = "vendor/big-window"
+    assert controller._backend_config() == {
+        "agents": {"compaction": {"model": "vendor/big-window"}}
+    }
+
+
+def test_backend_config_merges_with_the_operators_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing OPENCODE_CONFIG_CONTENT is kept and extended, not replaced."""
+    monkeypatch.setenv(
+        "OPENCODE_CONFIG_CONTENT",
+        json.dumps({"agents": {"compaction": {"prompt": "short"}}, "theme": "x"}),
+    )
+    environment = _backend_environment({"agents": {"compaction": {"model": "a/b"}}})
+    merged = json.loads(environment["OPENCODE_CONFIG_CONTENT"])
+    assert merged == {
+        "agents": {"compaction": {"prompt": "short", "model": "a/b"}},
+        "theme": "x",
+    }
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", "{not json")
+    untouched = _backend_environment({"agents": {}})
+    assert untouched["OPENCODE_CONFIG_CONTENT"] == "{not json"
+    monkeypatch.delenv("OPENCODE_CONFIG_CONTENT")
+    assert "OPENCODE_CONFIG_CONTENT" not in _backend_environment(None)
+
+
+@pytest.mark.asyncio
+async def test_the_backend_is_started_with_the_compaction_override(
+    tmp_path: Path,
+) -> None:
+    """The OpenCode server receives the override in its environment."""
+    binary = tmp_path / "fake-opencode"
+    binary.write_text('#!/bin/sh\nenv -0 > "$0.env"\nexit 3\n', encoding="utf-8")
+    binary.chmod(0o700)
+    controller = OpenCodeController(
+        str(binary), "provider/model", startup_timeout_s=5.0
+    )
+    with pytest.raises(RuntimeError, match="exited with code 3"):
+        await controller._ensure_server()
+    dumped = (tmp_path / "fake-opencode.env").read_text(encoding="utf-8")
+    child_env = dict(
+        entry.split("=", 1) for entry in dumped.split("\0") if "=" in entry
+    )
+    content = json.loads(child_env["OPENCODE_CONFIG_CONTENT"])
+    assert content["agents"]["compaction"]["model"] == SENTINEL
+
+
+@pytest.mark.asyncio
+async def test_the_compaction_setting_is_validated_and_saved(tmp_path: Path) -> None:
+    """Modes and allowed models are accepted, saved and restored."""
+    controller = _controller(tmp_path)
+    controller._try_catalogue = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    chosen = await controller.set_compaction_model("vendor/big-window")
+    assert chosen["ok"] is True
+    assert chosen["compaction_model"] == "vendor/big-window"
+    refused = await controller.set_compaction_model("vendor/not-allowed")
+    assert refused["ok"] is False
+    assert controller.compaction_model == "vendor/big-window"
+    assert _controller(tmp_path).compaction_model == "vendor/big-window"
+    await controller.set_run_limit(9)
+    restarted = _controller(tmp_path)
+    assert restarted.compaction_model == "vendor/big-window"
+    assert restarted.max_concurrent_runs == 9
+    back = await restarted.set_compaction_model(" session ")
+    assert back["compaction_model"] == COMPACTION_SESSION
+
+
+def _compaction_responses(status: str, model: dict[str, str]) -> Any:  # noqa: ANN401
+    async def request(method: str, url: str, **kwargs: Any) -> FakeResponse:  # noqa: ANN401
+        del method, kwargs
+        if url.endswith("/message"):
+            messages: list[dict[str, Any]] = [
+                {
+                    "id": "msg_0002",
+                    "type": "compaction",
+                    "status": status,
+                    "reason": "auto",
+                    "model": model,
+                },
+                {"id": "msg_0001", "type": "user", "content": []},
+            ]
+            return FakeResponse({"data": messages, "cursor": {"next": None}})
+        if url.endswith(("/permission", "/form", "/inbox", "/job", "/active")):
+            return default_response(url)
+        return FakeResponse({"data": {}})
+
+    return request
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_is_counted_once_and_survives_a_restart(
+    tmp_path: Path,
+) -> None:
+    """Seen running, then finished, then again after a restart: one count."""
+    controller = _controller(tmp_path)
+    controller._backend_compaction_model = COMPACTION_SESSION
+    run = RunState("run_c", "ses_c", tmp_path, "build")
+    run.model = "opencode-go/deepseek-v4.1-flash#max"
+    controller._runs[run.run_id] = run
+    controller._refresh_children = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    own = {"providerID": "opencode-go", "id": "deepseek-v4.1-flash", "variant": "max"}
+    controller._request = _compaction_responses("running", own)  # type: ignore[method-assign]
+    await controller._poll(run)
+    assert run.compactions == 0
+    controller._request = _compaction_responses("completed", own)  # type: ignore[method-assign]
+    await controller._poll(run)
+    await controller._poll(run)
+    assert run.compactions == 1
+    assert controller.compaction_mismatch is None
+    assert any(item["type"] == "compaction" for item in run.activity)
+    controller._persist(run)
+
+    restarted = _controller(tmp_path)
+    restored = restarted._runs[run.run_id]
+    assert restored.compactions == 1
+    restarted._refresh_children = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    restarted._request = _compaction_responses("completed", own)  # type: ignore[method-assign]
+    await restarted._poll(restored)
+    assert restored.compactions == 1
+
+
+@pytest.mark.asyncio
+async def test_a_summary_by_another_model_is_reported(tmp_path: Path) -> None:
+    """If OpenCode ignores the override, doctor and configure_service say so."""
+    controller = _controller(tmp_path)
+    controller._backend_compaction_model = COMPACTION_SESSION
+    run = RunState("run_m", "ses_m", tmp_path, "build")
+    run.model = "opencode-go/deepseek-v4.1-flash#max"
+    controller._runs[run.run_id] = run
+    controller._refresh_children = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    terra = {"providerID": "openai", "id": "gpt-6.1-terra", "variant": "xhigh"}
+    controller._request = _compaction_responses("completed", terra)  # type: ignore[method-assign]
+    await controller._poll(run)
+    warning = controller.service_settings()["compaction_warning"]
+    assert "openai/gpt-6.1-terra#xhigh" in warning

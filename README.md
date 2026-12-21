@@ -38,7 +38,7 @@ project's first name.
 | `cancel_agent` | Attempt to stop the root, its descendants and their OpenCode-managed background jobs |
 | `set_agent_subagents` | Allow, forbid or limit the subagents a run may start, from its next turn |
 | `delete_agent` | Permanently delete a stopped run: its OpenCode sessions, subagents included, and its record |
-| `configure_service` | Read or change service settings: how many runs may be active at once |
+| `configure_service` | Read or change service settings: how many runs may be active at once, and which model writes compaction summaries |
 | `open_dashboard` | Return a single-use link that signs a browser on this machine into the dashboard |
 
 The MCP endpoint supports `stdio` and `streamable-http`. By default it runs on
@@ -232,6 +232,31 @@ such turns itself instead of ending the run.
   `wait_agent` refreshes it, re-arms the retry and moves it back to `running`.
   The continuation is sent only if the failed turn is still the session's
   latest state, so it is never sent twice.
+
+## Compaction
+
+When a run's history nears its model's context window, OpenCode compacts it:
+the compaction agent's model summarises the older history and the run
+continues from the summary. OpenCode fits that history into the *compaction*
+model's window, not the run's. A compaction model with a smaller window than
+the run's model can therefore digest only part of the history each time, and
+the run compacts again a few steps later, over and over; each pass costs a
+summarising call.
+
+By default this service makes every run compact with its own model, which
+always fits its own history. It does so only for the OpenCode server it starts,
+through `OPENCODE_CONFIG_CONTENT`, so the OpenCode desktop app and CLI keep
+your configured compaction model. `configure_service(compaction_model=...)`
+changes this: `session` (the default), `opencode` to keep OpenCode's own
+configuration, or an allowed model ID to have that model write every summary.
+The setting is saved and applies from the next service restart.
+
+OpenCode's configuration can set a compaction model but not remove one set
+elsewhere, so `session` names a deliberately unresolvable model, for which
+OpenCode falls back to the session's own. The service checks every compaction
+it sees: run activity records each one with the model that wrote it, and if a
+summary was written by another model than the run's, `doctor` and
+`configure_service` report it under `compaction_warning`.
 
 ## Safety and access
 

@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import contextlib
 import difflib
+import json
 import logging
 import math
 import os
@@ -89,6 +90,20 @@ _MONITOR_REFRESH_TIMEOUT_S = 4.0
 # Bounds for the concurrent-run limit an operator may set.
 MAX_RUN_LIMIT = 500
 _SERVICE_SETTINGS_KEY = "service"
+# Which model writes a run's compaction summaries: "session" (the run's own
+# model), "opencode" (whatever OpenCode's configuration says) or a model ID.
+COMPACTION_SESSION = "session"
+_MAX_COMPACTION_IDS = 64
+_MAX_ID_CHARS = 128
+COMPACTION_OPENCODE = "opencode"
+# OpenCode summarises a session's history with the compaction agent's model
+# and fits the history into that model's window. A small-window compaction
+# model therefore digests only part of a large-window session's history each
+# time, and the session compacts again a few steps later. OpenCode falls back
+# to the session's own model when the compaction model cannot be resolved,
+# and its configuration cannot remove a model set elsewhere, so this
+# deliberately unresolvable name selects each session's own model.
+_SESSION_MODEL_SENTINEL = "opencode-subagents/session-model"
 # Monitor polls a newly completed run still gets, for text that lands after
 # the turn's end.
 _COMPLETION_SETTLE_POLLS = 2
@@ -564,18 +579,49 @@ def _unconfirmed_prompt_warning(reason: str) -> str:
     )
 
 
-def _backend_environment() -> dict[str, str]:
+def _backend_environment(config: dict[str, Any] | None = None) -> dict[str, str]:
     """Return this process's environment without the MCP's own settings.
 
     Agents run inside ``opencode serve`` and inherit its environment. They
     have no use for this service's state database, allowlist or limits, and
-    must not learn where the run database lives.
+    must not learn where the run database lives. ``config`` is merged into
+    ``OPENCODE_CONFIG_CONTENT``, which OpenCode layers over the user's own
+    configuration for this server only.
     """
-    return {
+    environment = {
         name: value
         for name, value in os.environ.items()
         if not name.startswith("OPENCODE_SUBAGENTS_")
     }
+    if config:
+        existing: object = {}
+        raw = environment.get("OPENCODE_CONFIG_CONTENT", "")
+        if raw.strip():
+            try:
+                existing = json.loads(raw)
+            except ValueError:
+                logging.getLogger(__name__).warning(
+                    "OPENCODE_CONFIG_CONTENT is not JSON; leaving it as it is"
+                )
+                return environment
+        if isinstance(existing, dict):
+            merged = _deep_merge(cast("dict[str, Any]", existing), config)
+            environment["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged)
+    return environment
+
+
+def _deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """Merge ``extra`` into a copy of ``base``; nested objects merge too."""
+    merged = dict(base)
+    for key, value in extra.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(
+                cast("dict[str, Any]", current), cast("dict[str, Any]", value)
+            )
+        else:
+            merged[key] = value
+    return merged
 
 
 def _finite_number(value: object) -> TypeGuard[int | float]:
@@ -913,6 +959,34 @@ def _saved_usage_sessions(payload: dict[str, Any]) -> dict[str, list[Any]]:
     return readings
 
 
+def _model_ref(raw: object) -> str | None:
+    """Render OpenCode's ``{providerID, id, variant}`` as ``provider/id#variant``."""
+    entry = _as_dict(raw)
+    provider, model_id = entry.get("providerID"), entry.get("id")
+    if not isinstance(provider, str) or not isinstance(model_id, str):
+        return None
+    variant = entry.get("variant")
+    base = f"{provider}/{model_id}"
+    if isinstance(variant, str) and variant and variant != "default":
+        return f"{base}#{variant}"
+    return base
+
+
+def _saved_ids(value: object) -> set[str]:
+    """Saved message IDs, ignoring anything that is not a short string."""
+    items = cast("list[object]", value) if isinstance(value, list) else []
+    return {
+        item
+        for item in items[-_MAX_COMPACTION_IDS:]
+        if isinstance(item, str) and len(item) <= _MAX_ID_CHARS
+    }
+
+
+def _saved_count(value: object) -> int:
+    """A saved non-negative count, or 0 when malformed."""
+    return value if type(value) is int and value >= 0 else 0
+
+
 def _saved_retry_state(payload: dict[str, Any]) -> dict[str, Any]:
     """Read the retry fields of a saved run, ignoring malformed values."""
     due = payload.get("retry_due_at")
@@ -1040,6 +1114,11 @@ class RunState:
     retry_fallback_used: bool = False
     retry_history: list[str] = field(default_factory=list)
     retry_sending: bool = False
+    # Completed compactions of the root session seen so far.
+    compactions: int = 0
+    # Compaction messages already counted: one is seen while it runs and
+    # again once finished, and after a restart.
+    compaction_ids: set[str] = field(default_factory=set[str], repr=False)
     retry_task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Not persisted: monitor polls a newly completed run still owes, and
     # finished-turn polls that could not read the messages.
@@ -1109,6 +1188,11 @@ class OpenCodeController:
         # operator (set_run_limit) replaces it until changed again.
         self.default_run_limit = max_concurrent_runs
         self.max_concurrent_runs = max_concurrent_runs
+        self.compaction_model = COMPACTION_SESSION
+        # The setting the running OpenCode server was started with.
+        self._backend_compaction_model: str | None = None
+        # Set when a compaction was written by another model than expected.
+        self.compaction_mismatch: str | None = None
         self._store = RunStore(state_path) if state_path else None
         self._load_service_settings()
         self._usage = UsageLedger(self._store)
@@ -1197,6 +1281,8 @@ class OpenCodeController:
                 "retry_failure_id": run.retry_failure_id,
                 "retry_fallback_used": run.retry_fallback_used,
                 "retry_history": run.retry_history,
+                "compactions": run.compactions,
+                "compaction_ids": sorted(run.compaction_ids)[-_MAX_COMPACTION_IDS:],
                 "usage_sessions": run.usage_sessions,
                 "pending_permissions": {
                     pid: {
@@ -1341,6 +1427,8 @@ class OpenCodeController:
                     ),
                     last_output_message_id=payload.get("last_output_message_id"),
                     **_saved_retry_state(payload),
+                    compactions=_saved_count(payload.get("compactions")),
+                    compaction_ids=_saved_ids(payload.get("compaction_ids")),
                     usage_sessions=_saved_usage_sessions(payload),
                     pending_permissions={
                         key: cast("dict[str, Any]", value)
@@ -2184,12 +2272,13 @@ class OpenCodeController:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=_backend_environment(),
+                env=_backend_environment(self._backend_config()),
                 # Its own process group, so stopping it also stops the shells
                 # and tools its agents started.
                 start_new_session=True,
             )
             process = self._process
+            self._backend_compaction_model = self.compaction_model
             assert process.stdout is not None
             password: str | None = None
             deadline = time.monotonic() + self.startup_timeout_s
@@ -2364,15 +2453,59 @@ class OpenCodeController:
         limit = saved.get("max_concurrent_runs")
         if type(limit) is int and 1 <= limit <= MAX_RUN_LIMIT:
             self.max_concurrent_runs = limit
+        compaction = saved.get("compaction_model")
+        if isinstance(compaction, str) and self._usable_compaction_model(compaction):
+            self.compaction_model = compaction
+
+    def _usable_compaction_model(self, value: str) -> bool:
+        if value in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
+            return True
+        try:
+            validate_model(value)
+        except ValueError:
+            return False
+        return True
+
+    def _backend_config(self) -> dict[str, Any] | None:
+        """Configuration this service layers over the user's for its server."""
+        if self.compaction_model == COMPACTION_OPENCODE:
+            return None
+        model = (
+            _SESSION_MODEL_SENTINEL
+            if self.compaction_model == COMPACTION_SESSION
+            else self.compaction_model
+        )
+        return {"agents": {"compaction": {"model": model}}}
+
+    async def _save_service_settings(self, **changes: object) -> None:
+        if self._store is None:
+            return
+        store = self._store
+
+        def write() -> None:
+            current = store.get_setting(_SERVICE_SETTINGS_KEY) or {}
+            store.set_setting(_SERVICE_SETTINGS_KEY, {**current, **changes})
+
+        await asyncio.to_thread(write)
 
     def service_settings(self) -> dict[str, Any]:
         """Describe the operator-adjustable service settings."""
-        return {
+        settings: dict[str, Any] = {
             "max_concurrent_runs": self.max_concurrent_runs,
             "configured_max_concurrent_runs": self.default_run_limit,
             "max_run_limit": MAX_RUN_LIMIT,
             "occupied": sum(r.phase in _OCCUPYING_PHASES for r in self._runs.values()),
+            "compaction_model": self.compaction_model,
         }
+        if self.compaction_mismatch is not None:
+            settings["compaction_warning"] = self.compaction_mismatch
+        running = self._backend_compaction_model
+        if running is not None and running != self.compaction_model:
+            settings["compaction_model_in_use"] = running
+            settings["compaction_model_note"] = (
+                "takes effect when OpenCode next starts (service restart)"
+            )
+        return settings
 
     async def set_run_limit(self, value: object) -> dict[str, Any]:
         """Change how many runs may be active at once, and keep it across restarts.
@@ -2386,19 +2519,48 @@ class OpenCodeController:
                 "error": f"max_concurrent_runs must be a whole number from 1 to "
                 f"{MAX_RUN_LIMIT}",
             }
-        if self._store is not None:
-            payload = {"max_concurrent_runs": value}
-            try:
-                await asyncio.to_thread(
-                    self._store.set_setting, _SERVICE_SETTINGS_KEY, payload
-                )
-            except (OSError, sqlite3.Error) as exc:
-                return {"ok": False, "error": f"could not save the limit: {exc}"}
+        try:
+            await self._save_service_settings(max_concurrent_runs=value)
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"could not save the limit: {exc}"}
         changed = value != self.max_concurrent_runs
         self.max_concurrent_runs = value
         if changed:
             self._publish_state_change()
         return {"ok": True, "changed": changed, **self.service_settings()}
+
+    async def set_compaction_model(self, value: object) -> dict[str, Any]:
+        """Choose which model writes compaction summaries for this service's runs.
+
+        ``session`` gives every run its own model, which always fits its own
+        history; ``opencode`` leaves OpenCode's configuration alone; a model
+        ID makes that model write every summary. Applies from OpenCode's next
+        start.
+        """
+        if not isinstance(value, str) or not value.strip():
+            return {"ok": False, "error": "compaction_model must be a string"}
+        choice = value.strip()
+        if choice not in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
+            try:
+                choice = validate_model(choice)
+                self.model_policy.select(choice, catalogue=await self._try_catalogue())
+            except ValueError as exc:
+                return {"ok": False, "error": f"compaction_model: {exc}"}
+        try:
+            await self._save_service_settings(compaction_model=choice)
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"could not save the setting: {exc}"}
+        changed = choice != self.compaction_model
+        self.compaction_model = choice
+        if changed:
+            self._publish_state_change()
+        return {"ok": True, "changed": changed, **self.service_settings()}
+
+    async def _try_catalogue(self) -> dict[str, frozenset[str]] | None:
+        try:
+            return await self.model_catalogue()
+        except (httpx.HTTPError, RuntimeError, OSError, ValueError):
+            return None
 
     async def _reserve_capacity(self) -> None:
         """Reserve one launch slot after a bounded, rotating stale-run check."""
@@ -3347,6 +3509,14 @@ class OpenCodeController:
                 elif message_type == "idle" and is_new:
                     self._record(run, "turn.idle", {"outcome": message.get("outcome")})
                     changed = True
+                elif (
+                    message_type == "compaction"
+                    and message.get("status") in {"completed", "failed"}
+                    and message_id not in run.compaction_ids
+                ):
+                    run.compaction_ids.add(message_id)
+                    self._observe_compaction(run, message)
+                    changed = True
 
             if messages and len(run.seen_message_ids) > _MAX_SEEN_MESSAGES:
                 recent_ids: set[str] = set()
@@ -3482,6 +3652,37 @@ class OpenCodeController:
                 self._notify(run)
 
     # -- recovery from transient provider errors --------------------------
+
+    def _observe_compaction(self, run: RunState, message: dict[str, Any]) -> None:
+        """Count a finished compaction and check who wrote its summary."""
+        status = str(message.get("status"))
+        written_by = _model_ref(message.get("model"))
+        if status == "completed":
+            run.compactions += 1
+        self._record(
+            run,
+            "compaction",
+            {
+                "status": status,
+                "reason": message.get("reason"),
+                "model": written_by,
+                "count": run.compactions,
+            },
+        )
+        expected = self._effective_model(run).partition("#")[0]
+        if (
+            self._backend_compaction_model == COMPACTION_SESSION
+            and written_by is not None
+            and written_by.partition("#")[0] != expected
+        ):
+            # OpenCode did not fall back to the session's model as expected.
+            self.compaction_mismatch = (
+                f"run {run.run_id} was compacted by {written_by}, not its own "
+                f"model {expected}"
+            )
+            logging.getLogger(__name__).warning(
+                "Compaction model override ineffective: %s", self.compaction_mismatch
+            )
 
     @staticmethod
     def _retry_signature(run: RunState) -> tuple[object, ...]:
