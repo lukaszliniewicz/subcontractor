@@ -28,6 +28,7 @@ from mcp.server.mcpserver import MCPServer
 from child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
 from controller import OpenCodeController, RunPhase, WaitUntil
 from dashboard import RunningDashboard, start_dashboard
+from model_policy import validate_model
 from operations import RunOperations
 from profile_store import ProfileStore
 
@@ -265,7 +266,8 @@ mcp = MCPServer(
         "pushing or deploying. A run that hits a short provider rate limit or "
         "server error stays running while the service retries it (the snapshot "
         "shows a retry object); only when those retries are used up does it "
-        "switch to a configured fallback model. Quota errors fail at once."
+        "switch to a configured fallback model. Quota and routing errors switch "
+        "at once to another provider's fallback, or fail when there is none."
     ),
 )
 
@@ -997,6 +999,7 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     *,
     until: WaitUntil = "activity",
     subagents: str = "inherit",
+    fallback_models: str | None = None,
 ) -> str:
     """Start a durable OpenCode agent run and wait briefly for useful progress.
 
@@ -1017,9 +1020,15 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     them, ``ask`` makes each one a permission request, ``all`` allows any, and
     comma-separated names (``"explore,general"``) allow only those. Change it
     later with set_agent_subagents.
+
+    ``fallback_models`` (comma-separated allowed model IDs, or ``none``)
+    replaces the service's fallback chain for this run. A run switches model
+    when retries of a passing error run out, or at once on a used-up quota or
+    unroutable model (then only to another provider's model); at most twice.
     """
     try:
         setting = normalise_subagents(subagents)
+        chain = _parse_fallbacks(fallback_models)
     except ValueError as exc:
         return json.dumps({"ok": False, "error": str(exc)})
     try:
@@ -1049,6 +1058,7 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
             profile_use=profile_use,
             until=until,
             subagents=setting,
+            fallback_models=chain,
         )
     except Exception as exc:  # noqa: BLE001 - MCP boundary returns structured backend errors
         return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -1311,6 +1321,20 @@ async def delete_agent(run_id: str) -> str:
     refused deletion changes nothing and can be repeated.
     """
     return json.dumps(await _operations().delete(run_id))
+
+
+def _parse_fallbacks(value: str | None) -> tuple[str, ...] | None:
+    """Read run_agent's fallback_models: None follows the service's chain."""
+    if value is None:
+        return None
+    text = value.strip()
+    if text.lower() in {"", "default", "service"}:
+        return None
+    if text.lower() == "none":
+        return ()
+    return tuple(
+        validate_model(item.strip()) for item in text.split(",") if item.strip()
+    )
 
 
 def _read_opencode_config() -> dict[str, Any]:

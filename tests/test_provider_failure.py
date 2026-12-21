@@ -446,9 +446,10 @@ async def test_server_errors_are_retried_too(
 
 @pytest.mark.asyncio
 async def test_quota_error_is_never_retried(tmp_path: Path) -> None:
-    """provider.go-limit ends the run at once, as before."""
+    """provider.go-limit is not waited out; the same provider cannot help."""
     session = Session(QUOTA_ERROR, [None])
-    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    same_provider = "azure-foundry/other-model"
+    controller, run = _recovering(tmp_path, session, fallbacks=(same_provider,))
     await controller._poll(run)
     assert run.phase == "failed"
     assert run.error is not None
@@ -457,6 +458,31 @@ async def test_quota_error_is_never_retried(tmp_path: Path) -> None:
     assert session.prompts == []
     assert session.model_posts == []
     assert not _events(run, "turn.retry")
+
+
+@pytest.mark.asyncio
+async def test_quota_error_switches_to_another_provider_at_once(
+    tmp_path: Path,
+) -> None:
+    """A used-up quota skips the retries and moves to another provider's model."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    await _drive(controller, run, lambda: run.phase == "completed")
+    assert not _events(run, "turn.retry")
+    assert run.model == FALLBACK
+    assert run.fallbacks_used == 1
+    assert len(session.prompts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_runs_own_chain_replaces_the_services(tmp_path: Path) -> None:
+    """fallback_models on the run wins; an empty chain means no fallback."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    run.fallback_models = ()
+    await controller._poll(run)
+    assert run.phase == "failed"
+    assert session.model_posts == []
 
 
 @pytest.mark.asyncio
@@ -637,3 +663,28 @@ async def test_rate_limited_model_cools_down_for_other_runs(tmp_path: Path) -> N
         _drive(controller, run_a, lambda: run_a.phase == "completed"),
         _drive(controller, run_b, lambda: run_b.phase == "completed"),
     )
+
+
+def test_a_run_switches_model_at_most_twice(tmp_path: Path) -> None:
+    """Once two fallbacks are used, no candidates remain."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    failure = controller_module._TurnError(QUOTA_ERROR, "msg_1", None)
+    assert controller._fallback_candidates(run, failure) == [FALLBACK]
+    run.fallbacks_used = controller_module.MAX_FALLBACKS_PER_RUN
+    assert controller._fallback_candidates(run, failure) == []
+
+
+@pytest.mark.asyncio
+async def test_a_runs_chain_must_name_allowed_models(tmp_path: Path) -> None:
+    """run_agent's fallback_models are parsed and checked against the policy."""
+    import server  # noqa: PLC0415
+
+    assert server._parse_fallbacks(None) is None
+    assert server._parse_fallbacks(" none ") == ()
+    assert server._parse_fallbacks("a/b, c/d#max") == ("a/b", "c/d#max")
+    session = Session(QUOTA_ERROR, [None])
+    controller, _ = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    assert await controller.check_fallback_models((FALLBACK, FALLBACK)) == (FALLBACK,)
+    with pytest.raises(ValueError, match="not allowed"):
+        await controller.check_fallback_models(("vendor/unlisted",))

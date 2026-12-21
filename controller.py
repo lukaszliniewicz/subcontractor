@@ -243,6 +243,22 @@ _RETRYABLE_ERROR_TYPES = frozenset({"provider.rate-limit"})
 # Not a provider error, but the same cure: the summariser's next attempt
 # usually fits OpenCode's template.
 _RETRYABLE_TURN_ERRORS = frozenset({"compaction.failed"})
+# Errors that waiting will not cure but another provider may: a used-up quota
+# or a model the provider cannot route. These switch to a fallback at once,
+# to a model from another provider.
+_SWITCH_TYPE_MARKERS = ("go-limit", "quota", "no-route", "billing", "credit")
+_SWITCH_TEXT_MARKERS = (
+    "insufficient_quota",
+    "exceeded your current quota",
+    "usage limit",
+    "weekly limit",
+    "monthly limit",
+    "endpoint is unavailable",
+)
+# Model switches one run may make in all, across failures.
+MAX_FALLBACKS_PER_RUN = 2
+# Models one run's own fallback chain may name.
+_MAX_RUN_FALLBACKS = 8
 _RETRYABLE_MESSAGES = ("failed to execute statement",)
 # Error types and wording that mean "this will not clear by itself".
 _NON_RETRYABLE_TYPE_MARKERS = (
@@ -405,6 +421,20 @@ class _TurnError:
             self.error_type in _RETRYABLE_ERROR_TYPES
             or self.status == _HTTP_TOO_MANY_REQUESTS
         )
+
+    @property
+    def switchable(self) -> bool:
+        """Whether another provider's model may succeed where waiting will not."""
+        kind = (self.error_type or "").casefold()
+        if any(marker in kind for marker in _SWITCH_TYPE_MARKERS):
+            return True
+        body = _as_dict(self.error.get("response")).get("body")
+        text = " ".join(
+            value.casefold()
+            for value in (self.error.get("message"), body)
+            if isinstance(value, str)
+        )
+        return any(marker in text for marker in _SWITCH_TEXT_MARKERS)
 
     @property
     def transient(self) -> bool:
@@ -1130,6 +1160,21 @@ def _saved_ids(value: object) -> set[str]:
     }
 
 
+def _saved_models(value: object) -> tuple[str, ...] | None:
+    """A saved per-run fallback chain; None (follow the service) if malformed."""
+    if not isinstance(value, list):
+        return None
+    models: list[str] = []
+    for item in cast("list[object]", value):
+        if not isinstance(item, str):
+            return None
+        try:
+            models.append(validate_model(item))
+        except ValueError:
+            return None
+    return tuple(models)
+
+
 def _saved_count(value: object) -> int:
     """A saved non-negative count, or 0 when malformed."""
     return value if type(value) is int and value >= 0 else 0
@@ -1260,6 +1305,10 @@ class RunState:
     # The failed turn (its idle message) the series of retries answers.
     retry_failure_id: str | None = None
     retry_fallback_used: bool = False
+    # The run's own fallback chain; None follows the service's.
+    fallback_models: tuple[str, ...] | None = None
+    # Fallback switches made so far, never reset (MAX_FALLBACKS_PER_RUN).
+    fallbacks_used: int = 0
     retry_history: list[str] = field(default_factory=list)
     retry_sending: bool = False
     # Completed compactions of the root session seen so far.
@@ -1444,6 +1493,12 @@ class OpenCodeController:
                 "retry_waited_s": run.retry_waited_s,
                 "retry_failure_id": run.retry_failure_id,
                 "retry_fallback_used": run.retry_fallback_used,
+                "fallback_models": (
+                    list(run.fallback_models)
+                    if run.fallback_models is not None
+                    else None
+                ),
+                "fallbacks_used": run.fallbacks_used,
                 "retry_history": run.retry_history,
                 "compactions": run.compactions,
                 "compaction_ids": sorted(run.compaction_ids)[-_MAX_COMPACTION_IDS:],
@@ -1603,6 +1658,8 @@ class OpenCodeController:
                     compaction_loop=payload.get("compaction_loop") is True,
                     reply_flag=_saved_flag(payload.get("reply_flag")),
                     stall_recoveries=_saved_count(payload.get("stall_recoveries")),
+                    fallback_models=_saved_models(payload.get("fallback_models")),
+                    fallbacks_used=_saved_count(payload.get("fallbacks_used")),
                     usage_sessions=_saved_usage_sessions(payload),
                     pending_permissions={
                         key: cast("dict[str, Any]", value)
@@ -2829,8 +2886,11 @@ class OpenCodeController:
         *,
         until: WaitUntil = "activity",
         subagents: SubagentSetting = "inherit",
+        fallback_models: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         effective_model = await self.select_model(model)
+        if fallback_models is not None:
+            fallback_models = await self.check_fallback_models(fallback_models)
         started_at = asyncio.get_running_loop().time()
         await self._reserve_capacity()
         try:
@@ -2885,6 +2945,7 @@ class OpenCodeController:
                 profile_use=profile_use,
                 managed_profile=profile_use is not None,
                 subagents=subagents,
+                fallback_models=fallback_models,
             )
             self._runs[run_id] = run
             self._session_to_run[session_id] = run_id
@@ -4021,6 +4082,10 @@ class OpenCodeController:
             return False  # already answered; the run ends as failed
         run.retry_failure_id = failure.message_id
         if not failure.transient:
+            if failure.switchable and self._fallback_candidates(run, failure):
+                return self._plan_fallback(
+                    run, failure, "waiting will not help", time.time()
+                )
             if run.retry_history:
                 run.retry_history.append(f"not retried further ({failure.label})")
             return False
@@ -4055,38 +4120,78 @@ class OpenCodeController:
                 exhausted = f"over {_RETRY_TOTAL_WAIT_S:.0f} s of waiting"
         if exhausted is not None:
             run.retry_history.append(f"retries exhausted ({exhausted})")
-            if run.retry_fallback_used or not any(
-                item != self._effective_model(run)
-                for item in self.model_policy.fallbacks
-            ):
+            if run.retry_fallback_used or not self._fallback_candidates(run, failure):
                 return False
-            run.retry_kind = "fallback"
-            run.retry_reason = f"{failure.label}; {exhausted}"
-            run.retry_due_at = now
-            self._record(
-                run,
-                "turn.fallback_planned",
-                {"model": self._effective_model(run), "reason": run.retry_reason},
-            )
-        else:
-            run.retry_attempts = attempt
-            run.retry_waited_s += delay
-            run.retry_kind = "retry"
-            run.retry_reason = failure.label
-            run.retry_due_at = due
-            run.retry_history.append(
-                f"retry {attempt} after {delay:.0f} s ({failure.label})"
-            )
-            self._record(
-                run,
-                "turn.retry",
-                {
-                    "attempt": attempt,
-                    "delay_s": round(delay, 1),
-                    "retry_at": round(due, 3),
-                    "reason": failure.label,
-                },
-            )
+            return self._plan_fallback(run, failure, exhausted, now)
+        run.retry_attempts = attempt
+        run.retry_waited_s += delay
+        run.retry_kind = "retry"
+        run.retry_reason = failure.label
+        run.retry_due_at = due
+        run.retry_history.append(
+            f"retry {attempt} after {delay:.0f} s ({failure.label})"
+        )
+        self._record(
+            run,
+            "turn.retry",
+            {
+                "attempt": attempt,
+                "delay_s": round(delay, 1),
+                "retry_at": round(due, 3),
+                "reason": failure.label,
+            },
+        )
+        del run.retry_history[:-_MAX_RETRY_HISTORY]
+        self._ensure_retry_task(run)
+        return True
+
+    async def check_fallback_models(self, models: tuple[str, ...]) -> tuple[str, ...]:
+        """Validate a run's own fallback chain; raise ``ValueError`` if unusable."""
+        if len(models) > _MAX_RUN_FALLBACKS:
+            message = f"at most {_MAX_RUN_FALLBACKS} fallback models"
+            raise ValueError(message)
+        checked: list[str] = []
+        for item in models:
+            model = await self.select_model(item)
+            if model not in checked:
+                checked.append(model)
+        return tuple(checked)
+
+    def _fallback_chain(self, run: RunState) -> tuple[str, ...]:
+        return (
+            run.fallback_models
+            if run.fallback_models is not None
+            else self.model_policy.fallbacks
+        )
+
+    def _fallback_candidates(self, run: RunState, failure: _TurnError) -> list[str]:
+        """Models this run may still switch to after ``failure``, in order.
+
+        After a quota or routing failure only another provider's models are
+        worth trying: the same provider shares the quota or the route.
+        """
+        if run.fallbacks_used >= MAX_FALLBACKS_PER_RUN:
+            return []
+        current = self._effective_model(run)
+        provider = current.partition("/")[0]
+        return [
+            item
+            for item in self._fallback_chain(run)
+            if item != current
+            and not (failure.switchable and item.partition("/")[0] == provider)
+        ]
+
+    def _plan_fallback(
+        self, run: RunState, failure: _TurnError, why: str, now: float
+    ) -> bool:
+        run.retry_kind = "fallback"
+        run.retry_reason = f"{failure.label}; {why}"
+        run.retry_due_at = now
+        self._record(
+            run,
+            "turn.fallback_planned",
+            {"model": self._effective_model(run), "reason": run.retry_reason},
+        )
         del run.retry_history[:-_MAX_RETRY_HISTORY]
         self._ensure_retry_task(run)
         return True
@@ -4218,9 +4323,7 @@ class OpenCodeController:
     ) -> str | None:
         """Switch to the first allowed fallback model that is not failing."""
         current = self._effective_model(run)
-        for candidate in self.model_policy.fallbacks:
-            if candidate == current:
-                continue
+        for candidate in self._fallback_candidates(run, failure):
             try:
                 await self.switch_run_model(run.run_id, candidate)
             except (ValueError, httpx.HTTPError) as exc:
@@ -4231,6 +4334,7 @@ class OpenCodeController:
                 )
                 continue
             run.retry_fallback_used = True
+            run.fallbacks_used += 1
             run.retry_history.append(f"switched to fallback model {candidate}")
             self._record(
                 run,
@@ -4559,6 +4663,10 @@ class OpenCodeController:
             payload["subagents"] = subagents_payload(run.subagents)
         if run.compactions:
             payload["compactions"] = run.compactions
+        if run.fallback_models is not None:
+            payload["fallback_models"] = list(run.fallback_models)
+        if run.fallbacks_used:
+            payload["fallbacks_used"] = run.fallbacks_used
         if flags := _run_flags(run):
             payload["flags"] = [
                 {"code": code, "detail": REPLY_FLAGS[code]} for code in flags

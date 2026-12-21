@@ -223,10 +223,9 @@ quota, so a run can meet a `429` that clears within seconds. The service retries
 such turns itself instead of ending the run.
 
 - **What is retried.** `provider.rate-limit`, and HTTP 429, 500, 502, 503 and 529
-  without a quota type, plus OpenCode's internal `Failed to execute statement`.
-  Quota, billing, authentication, context-length and other 4xx errors
-  (`provider.go-limit` among them) are never retried; the run fails at once
-  with the provider's reason, as before.
+  without a quota type, OpenCode's internal `Failed to execute statement`, and
+  `compaction.failed`. Quota, billing, authentication, context-length and other
+  4xx errors (`provider.go-limit` among them) are never retried.
 - **How.** The run stays `running`. After the wait, the service sends one fixed
   continuation prompt to the same session ("Your previous request stopped on a
   temporary provider error; nothing was rolled back. Continue from where you
@@ -238,11 +237,19 @@ such turns itself instead of ending the run.
   total (`_RETRY_MAX_ATTEMPTS`, `_RETRY_TOTAL_WAIT_S` in `controller.py`). A
   retry-after longer than 5 minutes (`_RETRY_MAX_DELAY_S`) is not waited for.
   A retry that succeeds ends the series; a later failure starts a new one.
-- **Fallback.** When the retries are used up and the model policy has
-  `fallback_models`, the run switches to the first allowed fallback that is not
-  the failing model and gets the continuation once more. The switch is
-  recorded as `model.switched` and `turn.fallback`. If that also fails, the run
-  ends as `failed`.
+- **Fallback.** When the retries are used up, the run switches to the first
+  model of its fallback chain that is not the failing model and gets the
+  continuation once more. A used-up quota or an unroutable model
+  (`provider.go-limit`, quota and billing errors, `provider.no-route`,
+  "Endpoint is unavailable") is not waited out: the run switches at once, and
+  only to a model from another provider, since the same provider shares the
+  quota or route. The chain is the model policy's `fallback_models`
+  (`configure_models`), or the run's own `run_agent(fallback_models=...)`
+  (comma-separated allowed models, or `none` for no fallback). A run switches
+  at most twice in all (`MAX_FALLBACKS_PER_RUN`); snapshots show
+  `fallbacks_used` and any `fallback_models` of the run's own. The switch is
+  recorded as `model.switched` and `turn.fallback`. Without a usable fallback
+  the run ends as `failed` with the provider's reason.
 - **Visibility.** `wait_agent` and `list_runs` show the run as `running`.
   `wait_agent` snapshots carry a `retry` object (`kind`, `attempt`, `retry_at`,
   `in_s`, `reason`) while a continuation is pending, and the activity log gets
