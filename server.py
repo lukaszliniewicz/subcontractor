@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 SERVER_NAME = "subcontractor"
-SERVER_VERSION = "0.8.0"
+SERVER_VERSION = "0.9.0"
 
 
 def _resolve_opencode_binary() -> str:
