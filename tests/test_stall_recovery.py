@@ -157,3 +157,40 @@ async def test_the_stall_setting_is_validated_and_saved(tmp_path: Path) -> None:
     restarted, _ = _controller(tmp_path)
     assert restarted.stall_minutes == 0
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_is_skipped_when_the_run_moved_on(tmp_path: Path) -> None:
+    """Progress or a cancel between the check and the send cancels the resend."""
+    controller, send = _controller(tmp_path)
+    run = _quiet_run(tmp_path)
+    controller._runs[run.run_id] = run
+    assert controller._check_stall(run, active=True) is True
+    run.progress_signature = ("moved",)
+    assert run.stall_task is not None
+    await run.stall_task
+    send.assert_not_awaited()
+    assert run.stall_recoveries == 0
+    assert run.activity[-1]["type"] == "stall.recovery_skipped"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_recovery_is_not_counted(tmp_path: Path) -> None:
+    """Only resends that went out use up the two recoveries."""
+    controller, send = _controller(tmp_path)
+    send.return_value = {"ok": False, "error": "model is being switched"}
+    run = _quiet_run(tmp_path)
+    controller._runs[run.run_id] = run
+    controller._check_stall(run, active=True)
+    assert run.stall_task is not None
+    await run.stall_task
+    assert run.stall_recoveries == 0
+    assert run.activity[-1]["type"] == "stall.recovery_failed"
+
+
+def test_a_compaction_in_progress_is_work() -> None:
+    """A running compaction among the newest messages is not a stall."""
+    busy: list[dict[str, Any]] = [{"type": "compaction", "status": "running"}]
+    done: list[dict[str, Any]] = [{"type": "compaction", "status": "completed"}]
+    assert controller_module._compacting(busy) is True
+    assert controller_module._compacting(done) is False

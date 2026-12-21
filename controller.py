@@ -1064,6 +1064,15 @@ def _model_ref(raw: object) -> str | None:
     return base
 
 
+def _compacting(messages: list[dict[str, Any]]) -> bool:
+    """Whether one of the newest messages is a compaction still in progress."""
+    return any(
+        item.get("type") == "compaction"
+        and item.get("status") not in {"completed", "failed"}
+        for item in messages[-3:]
+    )
+
+
 def _progress_signature(messages: list[dict[str, Any]]) -> tuple[object, ...]:
     """Summarise the newest message so any growth, reasoning included, shows."""
     if not messages:
@@ -1103,7 +1112,12 @@ def _run_flags(run: RunState) -> list[str]:
 
 
 def _final_reply(messages: list[dict[str, Any]]) -> str | None:
-    """The assistant text after the latest user message; None if no turn ended."""
+    """The last assistant text after the latest user message.
+
+    Earlier assistant messages in the turn are narration between tool calls;
+    the final one is the answer. ``""`` when the turn ended without text,
+    None when no turn has ended.
+    """
     last_user = max(
         (index for index, item in enumerate(messages) if item.get("type") == "user"),
         default=-1,
@@ -1111,24 +1125,33 @@ def _final_reply(messages: list[dict[str, Any]]) -> str | None:
     tail = messages[last_user + 1 :]
     if not any(item.get("type") == "idle" for item in tail):
         return None
-    parts: list[str] = []
+    reply = ""
     for item in tail:
         if item.get("type") != "assistant":
             continue
+        parts: list[str] = []
         for raw_part in _as_list(item.get("content")):
             part = _as_dict(raw_part)
             text = part.get("text")
             if part.get("type") == "text" and isinstance(text, str):
                 parts.append(text)
-    return "".join(parts)
+        if "".join(parts).strip():
+            reply = "".join(parts)
+    return reply
 
 
-def _reply_flag(reply: str | None) -> str | None:
-    """Classify a finished turn's reply: empty, a hand-over note, or fine."""
+def _reply_flag(reply: str | None, *, compacted: bool) -> str | None:
+    """Classify a finished turn's reply: empty, a hand-over note, or fine.
+
+    Hand-over notes followed compactions; without one, the same headings are
+    more likely an ordinary report, so they are not flagged.
+    """
     if reply is None:
         return None
     if not reply.strip():
         return "empty_reply"
+    if not compacted:
+        return None
     headings: set[str] = set()
     for line in reply.splitlines():
         match = _HEADING_LINE.match(line)
@@ -1161,17 +1184,23 @@ def _saved_ids(value: object) -> set[str]:
 
 
 def _saved_models(value: object) -> tuple[str, ...] | None:
-    """A saved per-run fallback chain; None (follow the service) if malformed."""
-    if not isinstance(value, list):
+    """A saved per-run fallback chain.
+
+    None (follow the service) when there is none; a damaged one becomes no
+    fallback at all, the cautious reading of a run that had its own chain.
+    """
+    if value is None:
         return None
+    if not isinstance(value, list):
+        return ()
     models: list[str] = []
     for item in cast("list[object]", value):
         if not isinstance(item, str):
-            return None
+            return ()
         try:
             models.append(validate_model(item))
         except ValueError:
-            return None
+            return ()
     return tuple(models)
 
 
@@ -1331,6 +1360,9 @@ class RunState:
     # last changed. Reasoning counts as progress, though it is not output.
     progress_signature: tuple[object, ...] = field(default=(), repr=False)
     last_progress_at: float = field(default_factory=time.time, repr=False)
+    # Not persisted: a run saved before compactions were tracked. Its next
+    # read only records the compactions it already had, without judging them.
+    compaction_baseline: bool = field(default=False, repr=False)
     retry_task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Not persisted: monitor polls a newly completed run still owes, and
     # finished-turn polls that could not read the messages.
@@ -1406,6 +1438,10 @@ class OpenCodeController:
         self._backend_compaction_model: str | None = None
         # Set when a compaction was written by another model than expected.
         self.compaction_mismatch: str | None = None
+        # When the running backend started; earlier compactions predate it.
+        self._backend_started_at = 0.0
+        self._backend_config_note: str | None = None
+        self._settings_lock = asyncio.Lock()
         self._store = RunStore(state_path) if state_path else None
         self._load_service_settings()
         self._usage = UsageLedger(self._store)
@@ -1653,6 +1689,7 @@ class OpenCodeController:
                     **_saved_retry_state(payload),
                     compactions=_saved_count(payload.get("compactions")),
                     compaction_ids=_saved_ids(payload.get("compaction_ids")),
+                    compaction_baseline="compaction_ids" not in payload,
                     assistant_steps=_saved_count(payload.get("assistant_steps")),
                     compaction_steps=_saved_steps(payload.get("compaction_steps")),
                     compaction_loop=payload.get("compaction_loop") is True,
@@ -2495,6 +2532,8 @@ class OpenCodeController:
 
             port = _free_port()
             self._base_url = f"http://127.0.0.1:{port}"
+            config = self._backend_config()
+            environment = _backend_environment(config)
             self._process = await asyncio.create_subprocess_exec(
                 self.binary,
                 "serve",
@@ -2505,13 +2544,24 @@ class OpenCodeController:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=_backend_environment(self._backend_config()),
+                env=environment,
                 # Its own process group, so stopping it also stops the shells
                 # and tools its agents started.
                 start_new_session=True,
             )
             process = self._process
+            self._backend_started_at = time.time()
             self._backend_compaction_model = self.compaction_model
+            self._backend_config_note = None
+            if config is not None and environment.get(
+                "OPENCODE_CONFIG_CONTENT"
+            ) == os.environ.get("OPENCODE_CONFIG_CONTENT"):
+                # The override could not be merged into the operator's value.
+                self._backend_compaction_model = COMPACTION_OPENCODE
+                self._backend_config_note = (
+                    "OPENCODE_CONFIG_CONTENT in the service's environment is not a "
+                    "JSON object, so the compaction setting could not be applied"
+                )
             assert process.stdout is not None
             password: str | None = None
             deadline = time.monotonic() + self.startup_timeout_s
@@ -2722,7 +2772,9 @@ class OpenCodeController:
             current = store.get_setting(_SERVICE_SETTINGS_KEY) or {}
             store.set_setting(_SERVICE_SETTINGS_KEY, {**current, **changes})
 
-        await asyncio.to_thread(write)
+        # Read-modify-write: two saves at once must not lose each other's key.
+        async with self._settings_lock:
+            await asyncio.to_thread(write)
 
     def service_settings(self) -> dict[str, Any]:
         """Describe the operator-adjustable service settings."""
@@ -2736,6 +2788,8 @@ class OpenCodeController:
         }
         if self.compaction_mismatch is not None:
             settings["compaction_warning"] = self.compaction_mismatch
+        if self._backend_config_note is not None:
+            settings["compaction_warning"] = self._backend_config_note
         running = self._backend_compaction_model
         if running is not None and running != self.compaction_model:
             settings["compaction_model_in_use"] = running
@@ -3774,8 +3828,13 @@ class OpenCodeController:
                     and message_id not in run.compaction_ids
                 ):
                     run.compaction_ids.add(message_id)
-                    self._observe_compaction(run, message)
+                    if not run.compaction_baseline:
+                        self._observe_compaction(run, message)
+                    elif message.get("status") == "completed":
+                        run.compactions += 1
                     changed = True
+            if messages_ok:
+                run.compaction_baseline = False
 
             if messages and len(run.seen_message_ids) > _MAX_SEEN_MESSAGES:
                 recent_ids: set[str] = set()
@@ -3885,7 +3944,10 @@ class OpenCodeController:
                     run.progress_signature = signature
                     run.last_progress_at = time.time()
             if next_phase == "running":
-                if self._check_stall(run, active=is_active):
+                # A failed read says nothing about progress; skip this poll.
+                if messages_ok and self._check_stall(
+                    run, active=is_active and not _compacting(messages)
+                ):
                     changed = True
             elif run.stalled:
                 run.stalled = False
@@ -3893,7 +3955,9 @@ class OpenCodeController:
             if messages_ok:
                 run.unread_completions = 0
                 if next_phase == "completed":
-                    flag = _reply_flag(_final_reply(messages))
+                    flag = _reply_flag(
+                        _final_reply(messages), compacted=run.compactions > 0
+                    )
                     if flag != run.reply_flag:
                         run.reply_flag = flag
                         if flag is not None:
@@ -3967,12 +4031,27 @@ class OpenCodeController:
             {"quiet_s": round(quiet), "attempt": run.stall_recoveries},
         )
         run.stall_task = asyncio.create_task(
-            self._recover_stall(run), name=f"subagents-stall-{run.run_id}"
+            self._recover_stall(run, run.progress_signature),
+            name=f"subagents-stall-{run.run_id}",
         )
         return True
 
-    async def _recover_stall(self, run: RunState) -> None:
+    async def _recover_stall(
+        self, run: RunState, signature: tuple[object, ...]
+    ) -> None:
         """Interrupt the frozen turn and ask the agent to carry on."""
+        async with run.control_lock:
+            if (
+                run.cancel_requested
+                or run.phase != "running"
+                or run.retry_due_at is not None
+                or run.progress_signature != signature
+            ):
+                # The run moved on, or someone else acted, since the check.
+                run.stall_recoveries = max(0, run.stall_recoveries - 1)
+                self._record(run, "stall.recovery_skipped", {})
+                self._notify(run)
+                return
         try:
             result = await self._message_serial(run.run_id, _STALL_PROMPT, "interrupt")
         except asyncio.CancelledError:
@@ -3983,6 +4062,7 @@ class OpenCodeController:
             if result.get("ok") is True:
                 self._record(run, "stall.resumed", {"attempt": run.stall_recoveries})
             else:
+                run.stall_recoveries = max(0, run.stall_recoveries - 1)
                 self._record(
                     run, "stall.recovery_failed", {"error": str(result.get("error"))}
                 )
@@ -4021,11 +4101,17 @@ class OpenCodeController:
             },
         )
         expected = self._effective_model(run).partition("#")[0]
+        created = _as_dict(message.get("time")).get("created")
         if (
-            self._backend_compaction_model == COMPACTION_SESSION
-            and written_by is not None
-            and written_by.partition("#")[0] != expected
+            self._backend_compaction_model != COMPACTION_SESSION
+            or written_by is None
+            or not _finite_number(created)
+            or float(created) / 1000 < self._backend_started_at
         ):
+            return
+        if written_by.partition("#")[0] == expected:
+            self.compaction_mismatch = None
+        else:
             # OpenCode did not fall back to the session's model as expected.
             self.compaction_mismatch = (
                 f"run {run.run_id} was compacted by {written_by}, not its own "
@@ -5363,6 +5449,9 @@ class OpenCodeController:
                 previous_intent = run.cancel_requested
                 # Once set, no new MCP command may register a backend dispatch.
                 run.cancel_requested = True
+                stall_task = run.stall_task
+                if stall_task is not None and not stall_task.done():
+                    stall_task.cancel()
                 if run.retry_due_at is not None:
                     self._record(run, "turn.retry_cancelled", {})
                     self._reset_retry(run)

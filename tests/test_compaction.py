@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
@@ -122,6 +123,7 @@ def _compaction_responses(status: str, model: dict[str, str]) -> Any:  # noqa: A
                     "status": status,
                     "reason": "auto",
                     "model": model,
+                    "time": {"created": int(time.time() * 1000)},
                 },
                 {"id": "msg_0001", "type": "user", "content": []},
             ]
@@ -201,7 +203,54 @@ async def test_a_summary_by_another_model_is_reported(tmp_path: Path) -> None:
 )
 def test_finished_replies_are_classified(reply: str, flag: str | None) -> None:
     """Empty and hand-over replies are flagged; ordinary reports are not."""
-    assert controller_module._reply_flag(reply) == flag
+    assert controller_module._reply_flag(reply, compacted=True) == flag
+
+
+def test_hand_over_headings_without_a_compaction_are_a_normal_report() -> None:
+    """A report titled 'What I did / What remains' is fine on an uncompacted run."""
+    report = "## What I did\n- fixed it\n## What remains\n- nothing urgent"
+    assert controller_module._reply_flag(report, compacted=False) is None
+    assert controller_module._reply_flag("", compacted=False) == "empty_reply"
+
+
+@pytest.mark.asyncio
+async def test_compactions_from_before_the_upgrade_are_not_judged(
+    tmp_path: Path,
+) -> None:
+    """A run saved without compaction tracking only records its old compactions."""
+    controller = _controller(tmp_path)
+    controller._backend_compaction_model = COMPACTION_SESSION
+    run = RunState("run_o", "ses_o", tmp_path, "build")
+    run.model = "opencode-go/deepseek-v4.1-flash#max"
+    run.compaction_baseline = True
+    controller._runs[run.run_id] = run
+    controller._refresh_children = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    terra = {"providerID": "openai", "id": "gpt-6.1-terra", "variant": "xhigh"}
+    controller._request = _compaction_responses("completed", terra)  # type: ignore[method-assign]
+    await controller._poll(run)
+    assert run.compactions == 1
+    assert run.compaction_baseline is False
+    assert "compaction_warning" not in controller.service_settings()
+    assert not [item for item in run.activity if item["type"] == "compaction"]
+
+
+@pytest.mark.asyncio
+async def test_a_compaction_before_the_backend_started_raises_no_warning(
+    tmp_path: Path,
+) -> None:
+    """Only compactions written by the current backend can show a mismatch."""
+    controller = _controller(tmp_path)
+    controller._backend_compaction_model = COMPACTION_SESSION
+    controller._backend_started_at = time.time() + 60
+    run = RunState("run_p", "ses_p", tmp_path, "build")
+    run.model = "opencode-go/deepseek-v4.1-flash#max"
+    controller._runs[run.run_id] = run
+    controller._refresh_children = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    terra = {"providerID": "openai", "id": "gpt-6.1-terra", "variant": "xhigh"}
+    controller._request = _compaction_responses("completed", terra)  # type: ignore[method-assign]
+    await controller._poll(run)
+    assert run.compactions == 1
+    assert "compaction_warning" not in controller.service_settings()
 
 
 def test_the_final_reply_is_the_text_after_the_last_user_message() -> None:

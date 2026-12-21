@@ -199,11 +199,15 @@ to do:
 
 - `empty_reply`: the final turn ended with no text, typically right after a
   compaction. Ask the agent for its report with `message_agent`.
-- `handoff_reply`: the final reply is a hand-over note (what was done, what
-  is left) instead of the result, the pattern of a model that lost the thread
-  after a compaction. Ask it to finish and deliver.
+- `handoff_reply`: on a run that has compacted, the final reply is a
+  hand-over note (what was done, what is left) instead of the result, the
+  pattern of a model that lost the thread after a compaction. Ask it to
+  finish and deliver. Without a compaction, the same headings are read as an
+  ordinary report.
 - `compaction_loop`: three compactions within 60 assistant steps, so each
   freed too little of the context window (see [Compaction](#compaction)).
+- `stalled`: a busy run stayed silent after two automatic recoveries (see
+  [Frozen streams and failed compactions](#frozen-streams-and-failed-compactions)).
 
 The snapshot also counts the root session's `compactions`, the dashboard
 shows flags on the run, and `wait_for_run.py` exits with `5`.
