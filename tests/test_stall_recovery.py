@@ -32,6 +32,7 @@ def _controller(tmp_path: Path) -> tuple[OpenCodeController, AsyncMock]:
     )
     send = AsyncMock(return_value={"ok": True})
     controller._message_serial = send  # type: ignore[method-assign]
+    controller._owned_background_jobs = AsyncMock(return_value=())  # type: ignore[method-assign]
     return controller, send
 
 
@@ -194,3 +195,33 @@ def test_a_compaction_in_progress_is_work() -> None:
     done: list[dict[str, Any]] = [{"type": "compaction", "status": "completed"}]
     assert controller_module._compacting(busy) is True
     assert controller_module._compacting(done) is False
+
+
+@pytest.mark.asyncio
+async def test_a_background_job_found_before_the_resend_stops_it(
+    tmp_path: Path,
+) -> None:
+    """Active polls do not list jobs, so the recovery checks them itself."""
+    controller, send = _controller(tmp_path)
+    controller._owned_background_jobs = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    run = _quiet_run(tmp_path)
+    controller._runs[run.run_id] = run
+    controller._check_stall(run, active=True)
+    assert run.stall_task is not None
+    await run.stall_task
+    send.assert_not_awaited()
+    assert run.activity[-1]["type"] == "stall.recovery_skipped"
+
+
+@pytest.mark.asyncio
+async def test_an_uncertain_resend_still_counts(tmp_path: Path) -> None:
+    """If the interrupt or prompt may have gone out, the attempt is used."""
+    controller, send = _controller(tmp_path)
+    send.side_effect = RuntimeError("response lost")
+    run = _quiet_run(tmp_path)
+    controller._runs[run.run_id] = run
+    controller._check_stall(run, active=True)
+    assert run.stall_task is not None
+    await run.stall_task
+    assert run.stall_recoveries == 1
+    assert run.activity[-1]["data"]["refunded"] is False

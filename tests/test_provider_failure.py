@@ -475,6 +475,17 @@ async def test_quota_error_switches_to_another_provider_at_once(
 
 
 @pytest.mark.asyncio
+async def test_a_routing_error_switches_before_retrying(tmp_path: Path) -> None:
+    """A 503 no-route is a routing failure first, a passing error second."""
+    no_route = {"type": "provider.no-route", "status": 503, "message": "no route"}
+    session = Session(no_route, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    await _drive(controller, run, lambda: run.phase == "completed")
+    assert not _events(run, "turn.retry")
+    assert run.model == FALLBACK
+
+
+@pytest.mark.asyncio
 async def test_a_runs_own_chain_replaces_the_services(tmp_path: Path) -> None:
     """fallback_models on the run wins; an empty chain means no fallback."""
     session = Session(QUOTA_ERROR, [None])

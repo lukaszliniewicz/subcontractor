@@ -289,7 +289,10 @@ through `OPENCODE_CONFIG_CONTENT`, so the OpenCode desktop app and CLI keep
 your configured compaction model. `configure_service(compaction_model=...)`
 changes this: `session` (the default), `opencode` to keep OpenCode's own
 configuration, or an allowed model ID to have that model write every summary.
-The setting is saved and applies from the next service restart.
+The setting is saved and applies from the next service restart. A saved model
+is checked against the model policy again whenever OpenCode starts: one the
+policy no longer allows is not used, runs compact with their own model, and
+`compaction_warning` says why.
 
 OpenCode's configuration can set a compaction model but not remove one set
 elsewhere, so `session` names a deliberately unresolvable model, for which
@@ -564,6 +567,10 @@ A restart stops the OpenCode backend, so runs in flight come back as
 Before a rollback, check that the saved state and model policy suit the older
 version (in particular [catalogue mode](#model-selection-failover-and-reusable-profiles)),
 and restore a backup only when necessary, keeping newer state aside.
+Versions before 0.9.0 do not know a run's own `fallback_models`: they ignore
+it, and drop it when they save the run, so after a rollback past 0.9.0 such
+runs follow the service's fallback chain. Cancel runs that rely on
+`fallback_models="none"` before rolling back.
 
 ## Model selection, failover and reusable profiles
 

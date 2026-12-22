@@ -119,9 +119,9 @@ _HANDOFF_HEADINGS = (
     "what to do next",
     "remaining work",
 )
-_HEADING_LINE = re.compile(
-    r"^\s*(?:#{1,6}\s*|\*\*|__)?\s*([A-Za-z' ]{3,40}?)\s*:?\s*(?:\*\*|__)?\s*:?\s*$"
-)
+# A heading is a short line of words, after markdown decoration is stripped.
+_HEADING_WORDS = re.compile(r"[A-Za-z']+(?: [A-Za-z']+)*")
+_MAX_HEADING_CHARS = 60
 REPLY_FLAGS = {
     "empty_reply": (
         "The final reply has no text. The agent may have stopped after a "
@@ -671,35 +671,40 @@ def _unconfirmed_prompt_warning(reason: str) -> str:
     )
 
 
-def _backend_environment(config: dict[str, Any] | None = None) -> dict[str, str]:
+def _backend_environment(
+    config: dict[str, Any] | None = None,
+) -> tuple[dict[str, str], bool]:
     """Return this process's environment without the MCP's own settings.
 
     Agents run inside ``opencode serve`` and inherit its environment. They
     have no use for this service's state database, allowlist or limits, and
     must not learn where the run database lives. ``config`` is merged into
     ``OPENCODE_CONFIG_CONTENT``, which OpenCode layers over the user's own
-    configuration for this server only.
+    configuration for this server only. The flag says whether ``config`` was
+    applied: an existing value that is not a JSON object is left alone.
     """
     environment = {
         name: value
         for name, value in os.environ.items()
         if not name.startswith("OPENCODE_SUBAGENTS_")
     }
-    if config:
-        existing: object = {}
-        raw = environment.get("OPENCODE_CONFIG_CONTENT", "")
-        if raw.strip():
-            try:
-                existing = json.loads(raw)
-            except ValueError:
-                logging.getLogger(__name__).warning(
-                    "OPENCODE_CONFIG_CONTENT is not JSON; leaving it as it is"
-                )
-                return environment
-        if isinstance(existing, dict):
-            merged = _deep_merge(cast("dict[str, Any]", existing), config)
-            environment["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged)
-    return environment
+    if not config:
+        return environment, True
+    existing: object = {}
+    raw = environment.get("OPENCODE_CONFIG_CONTENT", "")
+    if raw.strip():
+        try:
+            existing = json.loads(raw)
+        except ValueError:
+            existing = None
+    if not isinstance(existing, dict):
+        logging.getLogger(__name__).warning(
+            "OPENCODE_CONFIG_CONTENT is not a JSON object; leaving it as it is"
+        )
+        return environment, False
+    merged = _deep_merge(cast("dict[str, Any]", existing), config)
+    environment["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged)
+    return environment, True
 
 
 def _deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -1112,11 +1117,12 @@ def _run_flags(run: RunState) -> list[str]:
 
 
 def _final_reply(messages: list[dict[str, Any]]) -> str | None:
-    """The last assistant text after the latest user message.
+    """The text of the last assistant message after the latest user message.
 
     Earlier assistant messages in the turn are narration between tool calls;
-    the final one is the answer. ``""`` when the turn ended without text,
-    None when no turn has ended.
+    the last one is the answer, so narration before an empty last message does
+    not count. ``""`` when the turn ended without text, None when no turn has
+    ended.
     """
     last_user = max(
         (index for index, item in enumerate(messages) if item.get("type") == "user"),
@@ -1135,9 +1141,27 @@ def _final_reply(messages: list[dict[str, Any]]) -> str | None:
             text = part.get("text")
             if part.get("type") == "text" and isinstance(text, str):
                 parts.append(text)
-        if "".join(parts).strip():
-            reply = "".join(parts)
+        reply = "".join(parts)
     return reply
+
+
+def _heading_text(line: str) -> str | None:
+    """The lower-cased words of a heading-like line, or None.
+
+    Accepts ``## Objective``, ``**What I did:**``, ``__Next move__`` and bare
+    ``What remains:``. String stripping and one linear pattern keep this cheap
+    on any input.
+    """
+    text = line.strip()
+    if len(text) > _MAX_HEADING_CHARS:
+        return None
+    text = text.lstrip("#").strip()
+    for _ in range(2):
+        text = text.strip("*_").strip().rstrip(":").strip()
+    text = " ".join(text.split())
+    if not 3 <= len(text) <= 40 or not _HEADING_WORDS.fullmatch(text):  # noqa: PLR2004
+        return None
+    return text.lower()
 
 
 def _reply_flag(reply: str | None, *, compacted: bool) -> str | None:
@@ -1154,9 +1178,9 @@ def _reply_flag(reply: str | None, *, compacted: bool) -> str | None:
         return None
     headings: set[str] = set()
     for line in reply.splitlines():
-        match = _HEADING_LINE.match(line)
-        if match:
-            headings.add(match.group(1).strip().lower())
+        heading = _heading_text(line)
+        if heading is not None:
+            headings.add(heading)
     template = sum(heading in headings for heading in _TEMPLATE_HEADINGS)
     handoff = sum(heading in headings for heading in _HANDOFF_HEADINGS)
     if template >= 3 or handoff >= 2:  # noqa: PLR2004 - documented thresholds
@@ -1202,6 +1226,15 @@ def _saved_models(value: object) -> tuple[str, ...] | None:
         except ValueError:
             return ()
     return tuple(models)
+
+
+def _message_created_ms(message: dict[str, Any]) -> float | None:
+    created = _as_dict(message.get("time")).get("created")
+    return float(created) if _finite_number(created) else None
+
+
+def _saved_time(value: object) -> float:
+    return float(value) if _finite_number(value) and value > 0 else 0.0
 
 
 def _saved_count(value: object) -> int:
@@ -1345,6 +1378,9 @@ class RunState:
     # Compaction messages already counted: one is seen while it runs and
     # again once finished, and after a restart.
     compaction_ids: set[str] = field(default_factory=set[str], repr=False)
+    # Creation time (ms) of the newest compaction counted: older ones whose ID
+    # has dropped out of compaction_ids are not counted again after a restart.
+    compaction_counted_until: float = 0.0
     # Assistant messages seen, and the step count at recent compactions.
     assistant_steps: int = 0
     compaction_steps: list[int] = field(default_factory=list[int])
@@ -1538,6 +1574,7 @@ class OpenCodeController:
                 "retry_history": run.retry_history,
                 "compactions": run.compactions,
                 "compaction_ids": sorted(run.compaction_ids)[-_MAX_COMPACTION_IDS:],
+                "compaction_counted_until": run.compaction_counted_until,
                 "assistant_steps": run.assistant_steps,
                 "compaction_steps": run.compaction_steps,
                 "compaction_loop": run.compaction_loop,
@@ -1690,6 +1727,9 @@ class OpenCodeController:
                     compactions=_saved_count(payload.get("compactions")),
                     compaction_ids=_saved_ids(payload.get("compaction_ids")),
                     compaction_baseline="compaction_ids" not in payload,
+                    compaction_counted_until=_saved_time(
+                        payload.get("compaction_counted_until")
+                    ),
                     assistant_steps=_saved_count(payload.get("assistant_steps")),
                     compaction_steps=_saved_steps(payload.get("compaction_steps")),
                     compaction_loop=payload.get("compaction_loop") is True,
@@ -2532,8 +2572,10 @@ class OpenCodeController:
 
             port = _free_port()
             self._base_url = f"http://127.0.0.1:{port}"
-            config = self._backend_config()
-            environment = _backend_environment(config)
+            compaction, compaction_note = self._backend_compaction()
+            environment, applied = _backend_environment(
+                self._backend_config(compaction)
+            )
             self._process = await asyncio.create_subprocess_exec(
                 self.binary,
                 "serve",
@@ -2551,11 +2593,9 @@ class OpenCodeController:
             )
             process = self._process
             self._backend_started_at = time.time()
-            self._backend_compaction_model = self.compaction_model
-            self._backend_config_note = None
-            if config is not None and environment.get(
-                "OPENCODE_CONFIG_CONTENT"
-            ) == os.environ.get("OPENCODE_CONFIG_CONTENT"):
+            self._backend_compaction_model = compaction
+            self._backend_config_note = compaction_note
+            if not applied:
                 # The override could not be merged into the operator's value.
                 self._backend_compaction_model = COMPACTION_OPENCODE
                 self._backend_config_note = (
@@ -2752,15 +2792,29 @@ class OpenCodeController:
             return False
         return True
 
-    def _backend_config(self) -> dict[str, Any] | None:
-        """Configuration this service layers over the user's for its server."""
-        if self.compaction_model == COMPACTION_OPENCODE:
-            return None
-        model = (
-            _SESSION_MODEL_SENTINEL
-            if self.compaction_model == COMPACTION_SESSION
-            else self.compaction_model
+    def _backend_compaction(self) -> tuple[str, str | None]:
+        """The compaction setting a new backend gets, and why it differs.
+
+        A saved model is checked against the model policy now, not only when
+        it was saved: one the policy no longer allows is not handed history.
+        """
+        setting = self.compaction_model
+        if setting in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
+            return setting, None
+        if self.model_policy.permits(setting, self._catalogue):
+            return setting, None
+        return COMPACTION_SESSION, (
+            f"the saved compaction model {setting} is not allowed by the current "
+            "model policy (or could not be checked yet), so runs compact with "
+            "their own model"
         )
+
+    @staticmethod
+    def _backend_config(setting: str) -> dict[str, Any] | None:
+        """Configuration this service layers over the user's for its server."""
+        if setting == COMPACTION_OPENCODE:
+            return None
+        model = _SESSION_MODEL_SENTINEL if setting == COMPACTION_SESSION else setting
         return {"agents": {"compaction": {"model": model}}}
 
     async def _save_service_settings(self, **changes: object) -> None:
@@ -2769,7 +2823,11 @@ class OpenCodeController:
         store = self._store
 
         def write() -> None:
-            current = store.get_setting(_SERVICE_SETTINGS_KEY) or {}
+            try:
+                current = store.get_setting(_SERVICE_SETTINGS_KEY) or {}
+            except ValueError:
+                # Unreadable, as at startup: start afresh so a save repairs it.
+                current = {}
             store.set_setting(_SERVICE_SETTINGS_KEY, {**current, **changes})
 
         # Read-modify-write: two saves at once must not lose each other's key.
@@ -2786,16 +2844,28 @@ class OpenCodeController:
             "compaction_model": self.compaction_model,
             "stall_minutes": self.stall_minutes,
         }
-        if self.compaction_mismatch is not None:
-            settings["compaction_warning"] = self.compaction_mismatch
-        if self._backend_config_note is not None:
-            settings["compaction_warning"] = self._backend_config_note
         running = self._backend_compaction_model
+        warning = self.compaction_mismatch
+        if (
+            running is not None
+            and running not in {COMPACTION_SESSION, COMPACTION_OPENCODE}
+            and not self.model_policy.permits(running, self._catalogue)
+        ):
+            warning = (
+                f"the running OpenCode compacts with {running}, which the model "
+                "policy no longer allows; restart the service to stop it"
+            )
+        # Why the running backend differs from the setting, when it does.
+        if self._backend_config_note is not None:
+            warning = self._backend_config_note
+        if warning is not None:
+            settings["compaction_warning"] = warning
         if running is not None and running != self.compaction_model:
             settings["compaction_model_in_use"] = running
-            settings["compaction_model_note"] = (
-                "takes effect when OpenCode next starts (service restart)"
-            )
+            if self._backend_config_note is None:
+                settings["compaction_model_note"] = (
+                    "takes effect when OpenCode next starts (service restart)"
+                )
         return settings
 
     async def set_run_limit(self, value: object) -> dict[str, Any]:
@@ -3828,10 +3898,18 @@ class OpenCodeController:
                     and message_id not in run.compaction_ids
                 ):
                     run.compaction_ids.add(message_id)
-                    if not run.compaction_baseline:
-                        self._observe_compaction(run, message)
-                    elif message.get("status") == "completed":
-                        run.compactions += 1
+                    created = _message_created_ms(message)
+                    # One counted before a restart, its ID since dropped.
+                    counted = (
+                        created is not None and created <= run.compaction_counted_until
+                    )
+                    if not counted:
+                        if created is not None:
+                            run.compaction_counted_until = created
+                        if not run.compaction_baseline:
+                            self._observe_compaction(run, message)
+                        elif message.get("status") == "completed":
+                            run.compactions += 1
                     changed = True
             if messages_ok:
                 run.compaction_baseline = False
@@ -4039,32 +4117,49 @@ class OpenCodeController:
     async def _recover_stall(
         self, run: RunState, signature: tuple[object, ...]
     ) -> None:
-        """Interrupt the frozen turn and ask the agent to carry on."""
+        """Interrupt the frozen turn and ask the agent to carry on.
+
+        An interrupt that went out counts against the run's two recoveries
+        even when the continuation after it failed or its fate is unknown;
+        only a resend that was refused before anything was sent is refunded.
+        """
+        # An active poll does not list background jobs; look now. Unknown is
+        # treated as busy.
+        jobs = await self._owned_background_jobs(run)
         async with run.control_lock:
             if (
                 run.cancel_requested
                 or run.phase != "running"
                 or run.retry_due_at is not None
                 or run.progress_signature != signature
+                or run.inflight_controls
+                or jobs is None
+                or jobs
             ):
                 # The run moved on, or someone else acted, since the check.
                 run.stall_recoveries = max(0, run.stall_recoveries - 1)
                 self._record(run, "stall.recovery_skipped", {})
                 self._notify(run)
                 return
+        refused = False
         try:
             result = await self._message_serial(run.run_id, _STALL_PROMPT, "interrupt")
+            refused = result.get("ok") is not True
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - recovery must not crash the poll
+            # The interrupt, or even the prompt, may have reached OpenCode.
             result = {"ok": False, "error": _describe_error(exc)}
         async with run.control_lock:
             if result.get("ok") is True:
                 self._record(run, "stall.resumed", {"attempt": run.stall_recoveries})
             else:
-                run.stall_recoveries = max(0, run.stall_recoveries - 1)
+                if refused:
+                    run.stall_recoveries = max(0, run.stall_recoveries - 1)
                 self._record(
-                    run, "stall.recovery_failed", {"error": str(result.get("error"))}
+                    run,
+                    "stall.recovery_failed",
+                    {"error": str(result.get("error")), "refunded": refused},
                 )
             self._notify(run)
 
@@ -4167,11 +4262,14 @@ class OpenCodeController:
         elif failure.message_id == run.retry_failure_id:
             return False  # already answered; the run ends as failed
         run.retry_failure_id = failure.message_id
+        # A quota or routing failure is not waited out, even when its HTTP
+        # status (503, say) would otherwise be retried, if a model from
+        # another provider can take over.
+        if failure.switchable and self._fallback_candidates(run, failure):
+            return self._plan_fallback(
+                run, failure, "waiting will not help", time.time()
+            )
         if not failure.transient:
-            if failure.switchable and self._fallback_candidates(run, failure):
-                return self._plan_fallback(
-                    run, failure, "waiting will not help", time.time()
-                )
             if run.retry_history:
                 run.retry_history.append(f"not retried further ({failure.label})")
             return False

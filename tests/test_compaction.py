@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -39,13 +40,11 @@ def test_runs_compact_with_their_own_model_by_default(tmp_path: Path) -> None:
     """The service's OpenCode gets the sentinel unless told otherwise."""
     controller = _controller(tmp_path)
     assert controller.compaction_model == COMPACTION_SESSION
-    assert controller._backend_config() == {
+    assert controller._backend_config(controller._backend_compaction()[0]) == {
         "agents": {"compaction": {"model": SENTINEL}}
     }
-    controller.compaction_model = COMPACTION_OPENCODE
-    assert controller._backend_config() is None
-    controller.compaction_model = "vendor/big-window"
-    assert controller._backend_config() == {
+    assert controller._backend_config(COMPACTION_OPENCODE) is None
+    assert controller._backend_config("vendor/big-window") == {
         "agents": {"compaction": {"model": "vendor/big-window"}}
     }
 
@@ -58,17 +57,25 @@ def test_backend_config_merges_with_the_operators_own(
         "OPENCODE_CONFIG_CONTENT",
         json.dumps({"agents": {"compaction": {"prompt": "short"}}, "theme": "x"}),
     )
-    environment = _backend_environment({"agents": {"compaction": {"model": "a/b"}}})
+    environment, applied = _backend_environment(
+        {"agents": {"compaction": {"model": "a/b"}}}
+    )
+    assert applied is True
     merged = json.loads(environment["OPENCODE_CONFIG_CONTENT"])
     assert merged == {
         "agents": {"compaction": {"prompt": "short", "model": "a/b"}},
         "theme": "x",
     }
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", "{not json")
-    untouched = _backend_environment({"agents": {}})
+    untouched, applied = _backend_environment({"agents": {}})
+    assert applied is False
     assert untouched["OPENCODE_CONFIG_CONTENT"] == "{not json"
+    same = json.dumps({"agents": {"compaction": {"model": "a/b"}}})
+    monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", same)
+    _, applied = _backend_environment({"agents": {"compaction": {"model": "a/b"}}})
+    assert applied is True  # already in place counts as applied
     monkeypatch.delenv("OPENCODE_CONFIG_CONTENT")
-    assert "OPENCODE_CONFIG_CONTENT" not in _backend_environment(None)
+    assert "OPENCODE_CONFIG_CONTENT" not in _backend_environment(None)[0]
 
 
 @pytest.mark.asyncio
@@ -309,3 +316,73 @@ def test_three_quick_compactions_are_a_loop(tmp_path: Path) -> None:
     assert run.compaction_loop is True
     assert run.compactions == 5
     assert "compaction_loop" in controller_module._run_flags(run)
+
+
+def test_a_saved_compaction_model_the_policy_no_longer_allows_is_not_used(
+    tmp_path: Path,
+) -> None:
+    """The policy is checked when the backend starts, not only when saved."""
+    controller = _controller(tmp_path)
+    controller.compaction_model = "vendor/withdrawn"
+    setting, note = controller._backend_compaction()
+    assert setting == COMPACTION_SESSION
+    assert note is not None
+    assert "vendor/withdrawn" in note
+    controller.compaction_model = controller.model_policy.default
+    assert controller._backend_compaction() == (controller.model_policy.default, None)
+
+
+@pytest.mark.asyncio
+async def test_a_restart_does_not_recount_compactions_whose_ids_were_dropped(
+    tmp_path: Path,
+) -> None:
+    """Compactions older than the newest one counted are not counted again."""
+    controller = _controller(tmp_path)
+    run = RunState("run_r", "ses_r", tmp_path, "build")
+    run.compactions = 70
+    run.compaction_counted_until = time.time() * 1000 + 60_000
+    controller._runs[run.run_id] = run
+    controller._refresh_children = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    model = {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}
+    controller._request = _compaction_responses("completed", model)  # type: ignore[method-assign]
+    await controller._poll(run)
+    assert run.compactions == 70
+    assert run.compaction_loop is False
+
+
+def test_narration_before_an_empty_last_message_is_not_the_reply() -> None:
+    """Only the last assistant message is the reply, even when it is empty."""
+    messages: list[dict[str, Any]] = [
+        {"type": "user", "content": []},
+        {"type": "assistant", "content": [{"type": "text", "text": "I will look"}]},
+        {"type": "assistant", "content": []},
+        {"type": "idle", "outcome": "succeeded"},
+    ]
+    reply = controller_module._final_reply(messages)
+    assert reply == ""
+    assert controller_module._reply_flag(reply, compacted=False) == "empty_reply"
+
+
+def test_heading_detection_stays_fast_on_hostile_lines() -> None:
+    """Long runs of spaces cannot make the classifier backtrack."""
+    hostile = "## What I did" + " " * 5000 + "!\n" + "a" + " " * 5000 + "b"
+    started = time.perf_counter()
+    controller_module._reply_flag(hostile, compacted=True)
+    assert time.perf_counter() - started < 0.5
+    assert controller_module._heading_text("**What I did:**") == "what i did"
+    assert controller_module._heading_text("__Next   move__") == "next move"
+    assert controller_module._heading_text("Done, all tests pass.") is None
+
+
+@pytest.mark.asyncio
+async def test_a_save_repairs_an_unreadable_settings_record(tmp_path: Path) -> None:
+    """A damaged service record is replaced, as startup already ignores it."""
+    controller = _controller(tmp_path)
+    assert controller._store is not None
+    with sqlite3.connect(controller._store.path) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO settings (key, payload) VALUES (?, ?)",
+            ("service", "{broken"),
+        )
+    assert (await controller.set_stall_minutes(7))["ok"] is True
+    assert controller._store.get_setting("service") == {"stall_minutes": 7}
