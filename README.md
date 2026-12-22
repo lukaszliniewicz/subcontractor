@@ -193,9 +193,13 @@ passing provider error.
 
 OpenCode can also give up a turn without recording that it ended, for example
 when its database stays locked while it tries to write the failure. The run
-would look busy for ever. When OpenCode no longer runs the session, nothing is
-queued and the turn has no recorded end, the service resumes the run after a
-minute, within the same limit of two.
+would look busy for ever. When a turn has no recorded end and OpenCode has not
+been running it for a minute, the service asks the agent to carry on, within
+the same limit of two.
+
+A run is also flagged `stalled` when a prompt is queued, or a background job's
+result is due, and OpenCode has run nothing to take it up for `stall_minutes`.
+Nothing is sent then: another prompt would only join the queue.
 
 ### Results that need a second look
 

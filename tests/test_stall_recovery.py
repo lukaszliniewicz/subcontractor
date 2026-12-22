@@ -42,7 +42,7 @@ async def test_a_quiet_busy_run_is_interrupted_and_resumed(tmp_path: Path) -> No
     controller, send = _controller(tmp_path)
     run = _quiet_run(tmp_path)
     controller._runs[run.run_id] = run
-    assert controller._check_stall(run, active=True) is True
+    assert controller._check_stall(run, "frozen") is True
     assert run.stall_task is not None
     await run.stall_task
     send.assert_awaited_once_with(
@@ -52,7 +52,7 @@ async def test_a_quiet_busy_run_is_interrupted_and_resumed(tmp_path: Path) -> No
     types = [item["type"] for item in run.activity]
     assert types[-2:] == ["stall.recovering", "stall.resumed"]
     # The recovery itself counts as activity: no second attempt straight away.
-    assert controller._check_stall(run, active=True) is False
+    assert controller._check_stall(run, "frozen") is False
     assert send.await_count == 1
 
 
@@ -65,11 +65,11 @@ async def test_work_in_progress_is_not_a_stall(tmp_path: Path, busy_with: str) -
     """Executing tools, subagents, questions, jobs or reasoning keep it alone."""
     controller, send = _controller(tmp_path)
     run = _quiet_run(tmp_path)
-    active = True
+    cause: Any = "frozen"
     if busy_with == "tool":
         run.tool_states = {"msg_1:a": "completed", "msg_2:b": "running"}
     elif busy_with == "child":
-        run.child_info = {"ses_c": {"status": "running"}}  # type: ignore[dict-item]
+        run.active_children = {"ses_c"}
     elif busy_with == "permission":
         run.pending_permissions = {"per_1": {}}
     elif busy_with == "jobs":
@@ -77,10 +77,10 @@ async def test_work_in_progress_is_not_a_stall(tmp_path: Path, busy_with: str) -
     elif busy_with == "progress":
         run.last_progress_at = time.time()
     elif busy_with == "idle_session":
-        active = False
+        cause = None
     else:
         controller.stall_minutes = 0
-    assert controller._check_stall(run, active=active) is False
+    assert controller._check_stall(run, cause) is False
     assert run.stall_task is None
     send.assert_not_awaited()
 
@@ -105,17 +105,17 @@ async def test_a_run_still_silent_after_two_recoveries_is_flagged(
     run = _quiet_run(tmp_path)
     run.stall_recoveries = 2
     controller._runs[run.run_id] = run
-    controller._check_stall(run, active=True)
+    controller._check_stall(run, "frozen")
     assert run.stall_task is not None
     await run.stall_task
     assert run.stalled is True
     send.assert_not_awaited()
     assert controller_module._run_flags(run) == ["stalled"]
     # Still quiet: the flag stays without another look.
-    assert controller._check_stall(run, active=True) is False
+    assert controller._check_stall(run, "frozen") is False
     assert run.stalled is True
     run.last_progress_at = time.time()
-    assert controller._check_stall(run, active=True) is True
+    assert controller._check_stall(run, "frozen") is True
     assert run.stalled is False
 
 
@@ -125,11 +125,12 @@ async def test_a_used_up_run_with_background_work_is_not_flagged(
 ) -> None:
     """Background jobs, which active polls do not list, defer the flag."""
     controller, send = _controller(tmp_path)
-    controller._owned_background_jobs = AsyncMock(return_value=("job",))  # type: ignore[method-assign]
+    job = controller_module._BackgroundJob("job_1", "ses_s", "running", "sh_1")
+    controller._owned_background_jobs = AsyncMock(return_value=(job,))  # type: ignore[method-assign]
     run = _quiet_run(tmp_path)
     run.stall_recoveries = 2
     controller._runs[run.run_id] = run
-    controller._check_stall(run, active=True)
+    controller._check_stall(run, "frozen")
     assert run.stall_task is not None
     await run.stall_task
     assert run.stalled is False
@@ -151,7 +152,7 @@ async def test_turning_recovery_off_stops_a_resend_in_progress(
         return ()
 
     controller._owned_background_jobs = lookup  # type: ignore[method-assign,assignment]
-    controller._check_stall(run, active=True)
+    controller._check_stall(run, "frozen")
     assert run.stall_task is not None
     await run.stall_task
     send.assert_not_awaited()
@@ -211,7 +212,7 @@ async def test_a_recovery_is_skipped_when_the_run_moved_on(tmp_path: Path) -> No
     controller, send = _controller(tmp_path)
     run = _quiet_run(tmp_path)
     controller._runs[run.run_id] = run
-    assert controller._check_stall(run, active=True) is True
+    assert controller._check_stall(run, "frozen") is True
     run.progress_signature = ("moved",)
     assert run.stall_task is not None
     await run.stall_task
@@ -227,7 +228,7 @@ async def test_a_refused_recovery_is_not_counted(tmp_path: Path) -> None:
     send.return_value = {"ok": False, "error": "model is being switched"}
     run = _quiet_run(tmp_path)
     controller._runs[run.run_id] = run
-    controller._check_stall(run, active=True)
+    controller._check_stall(run, "frozen")
     assert run.stall_task is not None
     await run.stall_task
     assert run.stall_recoveries == 0
@@ -243,6 +244,20 @@ def test_a_compaction_in_progress_is_work() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_finished_job_does_not_prevent_a_recovery(tmp_path: Path) -> None:
+    """Its result waits for the frozen turn, so it would stay for ever."""
+    controller, send = _controller(tmp_path)
+    job = controller_module._BackgroundJob("job_1", "ses_s", "completed", "sh_1")
+    controller._owned_background_jobs = AsyncMock(return_value=(job,))  # type: ignore[method-assign]
+    run = _quiet_run(tmp_path)
+    controller._runs[run.run_id] = run
+    controller._check_stall(run, "frozen")
+    assert run.stall_task is not None
+    await run.stall_task
+    send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_background_job_found_before_the_resend_stops_it(
     tmp_path: Path,
 ) -> None:
@@ -251,7 +266,7 @@ async def test_a_background_job_found_before_the_resend_stops_it(
     controller._owned_background_jobs = AsyncMock(return_value=None)  # type: ignore[method-assign]
     run = _quiet_run(tmp_path)
     controller._runs[run.run_id] = run
-    controller._check_stall(run, active=True)
+    controller._check_stall(run, "frozen")
     assert run.stall_task is not None
     await run.stall_task
     send.assert_not_awaited()
@@ -265,7 +280,7 @@ async def test_an_uncertain_resend_still_counts(tmp_path: Path) -> None:
     send.side_effect = RuntimeError("response lost")
     run = _quiet_run(tmp_path)
     controller._runs[run.run_id] = run
-    controller._check_stall(run, active=True)
+    controller._check_stall(run, "frozen")
     assert run.stall_task is not None
     await run.stall_task
     assert run.stall_recoveries == 1
@@ -285,13 +300,13 @@ async def test_work_found_during_the_lookup_prevents_the_flag(
 
     async def lookup(_: RunState) -> tuple[object, ...]:
         if found == "child":
-            run.child_info = {"ses_c": {"status": "running"}}  # type: ignore[dict-item]
+            run.active_children = {"ses_c"}
         else:
             run.last_progress_at = time.time()
         return ()
 
     controller._owned_background_jobs = lookup  # type: ignore[method-assign,assignment]
-    controller._check_stall(run, active=True)
+    controller._check_stall(run, "frozen")
     assert run.stall_task is not None
     await run.stall_task
     assert run.stalled is False
