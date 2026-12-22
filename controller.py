@@ -2908,6 +2908,8 @@ class OpenCodeController:
         if handles(path, body, params or {}):
             if self._closing:
                 raise RuntimeError("controller is closed")
+            if not self.codex_enabled:
+                raise httpx.ConnectError("Codex is off")
             return await self._codex.request(method, path, body=body, params=params)
         await self._ensure_server()
         assert self._client is not None
@@ -3226,6 +3228,8 @@ class OpenCodeController:
             return {"ok": False, "error": f"could not save the setting: {exc}"}
         changed = value != self.codex_enabled
         self.codex_enabled = value
+        if not value:
+            await self._codex.client.rest()
         # The model list changes with it.
         self._catalogue = None
         return {"ok": True, "changed": changed, **self.service_settings()}

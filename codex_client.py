@@ -234,6 +234,11 @@ class CodexClient:
         if reader is not None and reader is not asyncio.current_task():
             await asyncio.gather(reader, return_exceptions=True)
 
+    async def rest(self) -> None:
+        """Stop Codex until it is needed again."""
+        async with self._start_lock:
+            await self._stop()
+
     async def close(self) -> None:
         """Stop Codex for good."""
         self._closed = True

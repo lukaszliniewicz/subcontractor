@@ -593,7 +593,12 @@ async def test_turning_codex_on_and_off(lab: Lab) -> None:
     run = await _start(controller, "wait")
     assert "still active" in (await controller.set_codex(False))["error"]
     await controller.cancel(run.run_id)
+    assert controller._codex.client.running
     assert (await controller.set_codex(False))["codex"] is False
+    # Nor does a look at an old run start it again.
+    await controller.wait(run.run_id, wait_seconds=0)
+    await controller._poll(run)
+    assert not controller._codex.client.running
     controller._codex.client.binary = str(lab.root / "missing")
     assert "not found" in (await controller.set_codex(True))["error"]
     assert (await lab.controller(codex=False)).codex_enabled is False

@@ -758,9 +758,10 @@ async def test_restart_during_the_wait_resumes_without_sending_twice(
     """A restored run re-arms its retry on recovery and sends one continuation."""
     session = Session(_rate_limit(), [None])
     first, run = _recovering(tmp_path, session)
+    # The process dies before the retry fires, however slow this machine is.
+    first._dispatch_retry = AsyncMock()  # type: ignore[method-assign]
     await first._poll(run)
     assert run.retry_due_at is not None
-    # The process dies before the retry fires.
     assert run.retry_task is not None
     run.retry_task.cancel()
     await asyncio.sleep(RATE_LIMIT_MS / 1000 + 0.1)
@@ -788,6 +789,7 @@ async def test_restart_after_the_continuation_went_out_does_not_resend(
     """If the old process sent the prompt but died before recording it, no repeat."""
     session = Session(_rate_limit(), [None])
     first, run = _recovering(tmp_path, session)
+    first._dispatch_retry = AsyncMock()  # type: ignore[method-assign]
     await first._poll(run)
     assert run.retry_task is not None
     run.retry_task.cancel()
