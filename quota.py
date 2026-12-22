@@ -52,7 +52,22 @@ class QuotaWindow:
 def _number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value if math.isfinite(value) else None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _reset_time(value: object, per_second: int) -> float | None:
+    """Read a time that can be shown as a date, in seconds."""
+    number = _number(value)
+    if number is None:
+        return None
+    try:
+        datetime.fromtimestamp(number / per_second, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return number / per_second
 
 
 def read_go_quota(body: object) -> tuple[QuotaWindow, ...]:
@@ -69,15 +84,13 @@ def read_go_quota(body: object) -> tuple[QuotaWindow, ...]:
         cast("dict[str, Any]", raw).items() if isinstance(raw, dict) else ()
     ):
         values = cast("dict[str, Any]", meter) if isinstance(meter, dict) else {}
-        percent, resets_ms = (
-            _number(values.get("percent")),
-            _number(values.get("resetsAt")),
-        )
+        percent = _number(values.get("percent"))
+        resets_at = _reset_time(values.get("resetsAt"), 1000)
         limited = values.get("limited")
-        if percent is None or resets_ms is None or not isinstance(limited, bool):
+        if percent is None or resets_at is None or not isinstance(limited, bool):
             windows.clear()
             break
-        windows.append(QuotaWindow(name, percent, limited, resets_ms / 1000))
+        windows.append(QuotaWindow(name, percent, limited, resets_at))
     if not windows:
         message = "OpenCode returned the figures in an unknown form"
         raise QuotaUnavailableError(message)
@@ -108,10 +121,8 @@ def read_codex_quota(reply: dict[str, Any]) -> tuple[QuotaWindow, ...]:
         if not isinstance(values, dict):
             continue
         meter = cast("dict[str, Any]", values)
-        percent, resets_at = (
-            _number(meter.get("usedPercent")),
-            _number(meter.get("resetsAt")),
-        )
+        percent = _number(meter.get("usedPercent"))
+        resets_at = _reset_time(meter.get("resetsAt"), 1)
         if percent is None or resets_at is None:
             continue
         name = _span(_number(meter.get("windowDurationMins")), position)
@@ -125,24 +136,46 @@ def read_codex_quota(reply: dict[str, Any]) -> tuple[QuotaWindow, ...]:
     return tuple(windows)
 
 
+def _prospects(source: str, *, found: bool) -> str:
+    """What becomes of a run on a model whose quota is used up."""
+    if source == CODEX_PROVIDER:
+        return (
+            "a run on this model would fail: runs in Codex cannot switch to "
+            "OpenCode's models"
+        )
+    if found:
+        return (
+            "a run on this model switches to the first alternative by itself, unless "
+            "it is given fallback_models of its own"
+        )
+    return (
+        "no configured fallback model is unaffected, so a run on this model would fail"
+    )
+
+
 def quota_report(
     model: str,
     quota: tuple[QuotaWindow, ...] | QuotaUnavailableError,
     *,
-    free_models: frozenset[str],
+    free_models: frozenset[str] | None,
     fallbacks: tuple[str, ...],
 ) -> dict[str, Any]:
     """Say whether ``model`` can be used now, as far as the quota goes.
 
     ``quota`` is the one of the model's own subscription, or that of OpenCode
-    Go when it has none.
+    Go when it has none. ``free_models`` is ``None`` when it is not known which
+    are free.
     """
     provider = model.partition("/")[0]
     source = CODEX_PROVIDER if provider == CODEX_PROVIDER else GO_PROVIDER
 
-    def draws_on_quota(item: str) -> bool:
+    def draws_on_quota(item: str) -> bool | None:
         name = item.partition("#")[0]
-        return name.partition("/")[0] == source and name not in free_models
+        if name.partition("/")[0] != source:
+            return False
+        if source == CODEX_PROVIDER:
+            return True
+        return None if free_models is None else name not in free_models
 
     report: dict[str, Any] = {"model": model, "quota_of": source}
     if isinstance(quota, QuotaUnavailableError):
@@ -151,8 +184,9 @@ def quota_report(
     else:
         now = time.time()
         report["quota"] = {item.name: item.describe(now) for item in quota}
-    if not draws_on_quota(model):
-        free = model.partition("#")[0] in free_models
+    drawing = draws_on_quota(model)
+    if drawing is False:
+        free = provider == GO_PROVIDER
         report["status"] = "not_reported"
         report["note"] = (
             "a free model does not draw on the Go quota; it has a limit of its own, "
@@ -162,27 +196,21 @@ def quota_report(
         )
     elif isinstance(quota, QuotaUnavailableError):
         report["status"] = "unknown"
+    elif drawing is None:
+        report["status"] = "unknown"
+        report["note"] = (
+            "OpenCode's model list could not be read, so this may be a free model, "
+            "which does not draw on the Go quota"
+        )
     elif spent := [item for item in quota if item.limited]:
         report["status"] = "used_up"
         report["available_at"] = datetime.fromtimestamp(
             max(item.resets_at for item in spent), UTC
         ).isoformat(timespec="seconds")
         report["alternatives"] = [
-            item for item in fallbacks if not draws_on_quota(item)
+            item for item in fallbacks if draws_on_quota(item) is False
         ]
-        if source == CODEX_PROVIDER:
-            report["note"] = (
-                "a run on this model would fail: runs in Codex cannot switch to "
-                "another provider, so start one with an alternative instead"
-            )
-        elif report["alternatives"]:
-            report["note"] = (
-                "a run on this model switches to the first alternative by itself"
-            )
-        else:
-            report["note"] = (
-                "no fallback model is unaffected, so a run on this model would fail"
-            )
+        report["note"] = _prospects(source, found=bool(report["alternatives"]))
     else:
         report["status"] = "available"
     return report

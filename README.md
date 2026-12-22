@@ -2,11 +2,11 @@
 
 An MCP server that lets an orchestrating agent (Claude Code, a ChatGPT
 connector or any other MCP client) hand work to coding agents and supervise
-them while it gets on with something else. It currently drives
-[OpenCode](https://opencode.ai) v2: the MCP process supervises a
-loopback-only, password-protected `opencode serve` instance, and long tasks
-return a `run_id` that can be polled, steered or cancelled independently of a
-single MCP request.
+them while it gets on with something else. It drives
+[OpenCode](https://opencode.ai) v2, and optionally the
+[Codex CLI](#runs-in-codex): the MCP process supervises a loopback-only,
+password-protected `opencode serve` instance, and long tasks return a `run_id`
+that can be polled, steered or cancelled independently of a single MCP request.
 
 I wrote this for my own workstation, where several orchestrators share one
 service, and I'm sharing it as it is. It works for me and I fix what I need;
@@ -22,7 +22,7 @@ project's first name.
 | `find_paths` | Find candidate working directories within configured roots |
 | `list_agents` | List native agent profiles with configured and effective models |
 | `find_models` | Look up a model's exact ID by name (`"kimi k3"`, `"sonnet 5.5"`), with price, context and variants |
-| `check_quota` | Say whether a model's quota allows new runs, and how much of the OpenCode Go allowance is used |
+| `check_quota` | Say whether a model's quota allows new runs, and how much of the OpenCode Go or Codex allowance is used |
 | `list_models`, `configure_models` | Show the model policy and per-provider counts; manage the persistent default, allowlist, fallbacks and access mode |
 | `switch_agent_model` | Change the model of a saved run for its *subsequent* turns |
 | `list_profiles`, `get_profile` | Inspect reusable MCP-managed profiles |
@@ -39,7 +39,7 @@ project's first name.
 | `cancel_agent` | Attempt to stop the root, its descendants and their OpenCode-managed background jobs |
 | `set_agent_subagents` | Allow, forbid or limit the subagents a run may start, from its next turn |
 | `delete_agent` | Permanently delete a stopped run: its OpenCode sessions, subagents included, and its record |
-| `configure_service` | Read or change service settings: how many runs may be active at once, and which model writes compaction summaries |
+| `configure_service` | Read or change service settings: how many runs may be active at once, which model writes compaction summaries, whether models of Codex are offered, and others |
 | `open_dashboard` | Return a single-use link that signs a browser on this machine into the dashboard |
 
 The MCP endpoint supports `stdio` and `streamable-http`. By default it runs on
@@ -290,20 +290,26 @@ such turns itself instead of ending the run.
 
 ### Checking the quota first
 
-`check_quota` answers before a run is started. For the default model, or the
-one passed as `model`, `status` is:
+`check_quota` answers before a run is started. It refuses a model that a run
+could not use. For the default model, or the one passed as `model`, `status`
+is:
 
-- `available`: the model draws on the OpenCode Go quota, and there is some left.
+- `available`: the model draws on the OpenCode Go or Codex quota, and there is
+  some left.
 - `used_up`: it does, and there is none until `available_at`. `alternatives`
-  lists the fallback models that still work; a run started anyway switches to
-  the first of them by itself.
+  lists the configured fallback models that still work; a run started anyway
+  switches to the first of them by itself, unless it was given
+  `fallback_models` of its own.
 - `not_reported`: a free model, or another provider. OpenCode has no figures
   for these.
-- `unknown`: the figures could not be read; `go_quota_unavailable` says why.
+- `unknown`: the figures could not be read (`quota_unavailable` says why), or
+  the model list could not, so that the model may be a free one.
 
-`go_quota` shows the rolling, weekly and monthly allowance, with the share used
-and the time of the next reset. Go by `limited` rather than by the percentage:
-it is what OpenCode Go itself reports. The figures are cached for 30 seconds.
+`quota` shows the allowance for each period (rolling, weekly and monthly for
+OpenCode Go), with the share used and the time of the next reset; `quota_of`
+names the subscription. Go by `limited` rather than by the percentage: it is
+what the subscription itself reports. OpenCode Go's figures are cached for 30
+seconds.
 
 OpenCode reads them from its Console, so the service's OpenCode database needs
 a sign-in with an OpenCode account that has a Go plan
@@ -371,6 +377,34 @@ it:
 - A version without this setting ignores runs kept in another file, so rolling
   back hides them but does not harm them.
 
+## Runs in Codex
+
+`configure_service(codex=true)` offers the models of the Codex CLI beside
+OpenCode's, as `codex/<model>` with the reasoning effort as the variant
+(`codex/gpt-6-luna#low`). It needs the CLI installed and signed in
+(`codex login`); runs then use that account and its limits, so the setting is
+off by default. `find_models("codex")` lists the models. In `allowlist` mode
+they also have to be allowed with `configure_models`.
+
+The service starts `codex app-server` when a run first needs it. Such a run is
+waited for, steered, retried, cancelled, continued after a restart, shown on
+the dashboard and deleted like any other. The differences:
+
+- `agent` is `plan` or `build`; OpenCode's other profiles do not exist there.
+  `plan` runs in Codex's read-only sandbox and never asks. `build` may write in
+  its working folder and asks before it does more, which shows as a permission
+  request. Codex's own configuration, instructions and MCP servers apply.
+- `subagents` is `none` or the default, and cannot be changed later.
+- A run stays where it started: its model can be switched, and falls back, only
+  to another of Codex's models.
+- Codex cannot put questions to the caller: it is told that there is no answer.
+- Messages queued behind a running turn are kept in memory, so a restart of the
+  service loses them.
+- Codex reports tokens but no costs, so its runs count as costing nothing.
+
+Codex calls the app-server's protocol experimental; I verified this with
+version 0.179.0.
+
 ## Safety and access
 
 - HTTP binds to `127.0.0.1` by default. To reach it from another machine or a hosted client, put an authenticating tunnel or reverse proxy in front of it rather than binding MCP directly to a public interface: the MCP port itself has no authentication.
@@ -391,6 +425,7 @@ it:
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `OPENCODE_SUBAGENTS_BIN` | `opencode` on PATH or local install | OpenCode binary |
+| `OPENCODE_SUBAGENTS_CODEX_BIN` | `codex` on PATH | Codex CLI, used once `configure_service(codex=true)` is set |
 | `OPENCODE_SUBAGENTS_MODEL` | `opencode-go/deepseek-v4.1-flash` | Initial preferred model; the OpenCode Go alias does not expose its exact checkpoint |
 | `OPENCODE_SUBAGENTS_ALLOWED_MODELS` | Discovered from local OpenCode profiles + default | Comma-separated initial allowlist; after first MCP policy change the saved list takes precedence |
 | `OPENCODE_SUBAGENTS_MODEL_ACCESS` | `catalogue` | `catalogue` also permits any enabled model from a connected OpenCode provider; `allowlist` permits only the curated list. After the first MCP policy change the saved mode takes precedence |

@@ -63,6 +63,7 @@ class OpenCode:
                     "providerID": name.partition("/")[0],
                     "id": name.partition("/")[2],
                     "enabled": True,
+                    "variants": [{"id": "max"}],
                     "cost": [{"input": price, "output": price}],
                 }
                 for name, price in self.prices.items()
@@ -160,6 +161,8 @@ async def test_models_outside_the_quota_are_not_called_available(
         ({"data": {"workspace": {}, "budgets": []}}, 200, "no OpenCode Go plan"),
         ({"data": {"go": {"rolling": {"percent": "34"}}}}, 200, "unknown form"),
         ({"data": {"go": {}}}, 200, "unknown form"),
+        (_limits(rolling=_meter(10**400, HOUR)), 200, "unknown form"),
+        (_limits(rolling=_meter(34, 1e300)), 200, "unknown form"),
         ({}, 404, "does not report usage limits"),
         ({}, 503, "HTTP 503"),
         (httpx.ReadTimeout("slow"), 200, "ReadTimeout"),
@@ -178,21 +181,42 @@ async def test_missing_figures_are_explained(
     assert reason in reply["quota_unavailable"]
 
 
+@pytest.mark.parametrize(
+    ("model", "reason"),
+    [
+        ("opencode-go/payd", "not allowed"),
+        (f"{PAID}#huge", "not advertised"),
+        ("no-provider", "provider"),
+        # On the allowlist, but its provider is not signed in.
+        ("absent/model", "find_models"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_a_wrong_name_is_not_called_available(check: Any) -> None:  # noqa: ANN401
-    opencode = OpenCode(_limits())
-    assert "find_models" in (await check(opencode, "opencode-go/payd"))["error"]
-    assert (await check(opencode, "no-provider"))["ok"] is False
+async def test_a_model_no_run_could_use_is_not_called_available(
+    check: Any,  # noqa: ANN401
+    model: str,
+    reason: str,
+) -> None:
+    reply = await check(OpenCode(_limits()), model, (ELSEWHERE, "absent/model"))
+    assert reply["ok"] is False
+    assert reason in reply["error"]
 
 
+@pytest.mark.parametrize("spent", [True, False])
 @pytest.mark.asyncio
-async def test_prices_are_not_needed_for_the_figures(check: Any) -> None:  # noqa: ANN401
-    """Without them a free model counts as a paid one, as for fallbacks."""
-    opencode = OpenCode(_limits(rolling=_meter(100, HOUR, limited=True)))
+async def test_without_prices_a_go_model_may_be_a_free_one(
+    check: Any,  # noqa: ANN401
+    *,
+    spent: bool,
+) -> None:
+    """The figures are given all the same."""
+    opencode = OpenCode(_limits(rolling=_meter(99, HOUR, limited=spent)))
     opencode.prices = None
     reply = await check(opencode, FREE)
-    assert reply["status"] == "used_up"
-    assert reply["alternatives"] == [ELSEWHERE]
+    assert (reply["ok"], reply["status"]) == (True, "unknown")
+    assert reply["quota"]["rolling"]["used_percent"] == 99
+    assert "may be a free model" in reply["note"]
+    assert (await check(opencode, ELSEWHERE))["status"] == "not_reported"
 
 
 @pytest.mark.asyncio

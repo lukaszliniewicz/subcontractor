@@ -122,7 +122,7 @@ def play(thread: dict[str, Any], turn: dict[str, Any], prompt: str) -> None:
         save(thread)
         sys.exit(1)
     elif word == "delegate":
-        child = {"id": new_id(), "cwd": thread["cwd"], "turns": []}
+        child: dict[str, Any] = {"id": new_id(), "cwd": thread["cwd"], "turns": []}
         child["parentThreadId"] = thread["id"]
         OPEN[child["id"]] = child
         item(
@@ -182,7 +182,8 @@ def handle(  # noqa: C901, PLR0911, PLR0912
     """Return the result, and what is to happen once it has been sent."""
     match method:
         case "thread/start":
-            thread = {"id": new_id(), "turns": [], "createdAt": int(time.time())}
+            thread: dict[str, Any] = {"id": new_id(), "turns": []}
+            thread["createdAt"] = int(time.time())
             thread.update(cwd=params["cwd"], model=params.get("model"))
             OPEN[thread["id"]] = thread
             return {"thread": {**thread, "turns": []}}, None
@@ -222,7 +223,11 @@ def handle(  # noqa: C901, PLR0911, PLR0912
             return {}, lambda: end(thread, turn, "interrupted")
         case "model/list":
             efforts = [{"reasoningEffort": name} for name in ("low", "high")]
-            model = {"id": "gpt-test", "displayName": "GPT Test", "hidden": False}
+            model: dict[str, Any] = {
+                "id": "gpt-test",
+                "displayName": "GPT Test",
+                "hidden": False,
+            }
             model.update(supportedReasoningEfforts=efforts, inputModalities=["text"])
             return {"data": [model], "nextCursor": None}, None
         case "account/rateLimits/read":

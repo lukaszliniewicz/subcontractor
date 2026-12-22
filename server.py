@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 SERVER_NAME = "subcontractor"
-SERVER_VERSION = "0.10.0"
+SERVER_VERSION = "0.11.0"
 
 
 def _resolve_opencode_binary() -> str:
@@ -236,13 +236,15 @@ mcp = MCPServer(
     version=SERVER_VERSION,
     lifespan=_controller_lifespan,
     instructions=(
-        "Controls durable OpenCode agent sessions for multiple orchestrators. "
+        "Controls durable agent sessions, in OpenCode and optionally Codex, for "
+        "multiple orchestrators. "
         "Start with doctor, list_models and list_agents. Choose a primary agent: "
         "plan for read-only analysis, build for implementation, or a specialised "
         "profile for its documented purpose. To use a specific model, look up "
         "its exact ID with find_models (e.g. find_models('kimi k3')) and pass "
         "it as run_agent(model=...); otherwise the profile model or default "
-        "applies. Manage the default, curated allowlist, fallbacks and access "
+        "applies. Models named codex/... run in Codex, with the agents plan and "
+        "build only. Manage the default, curated allowlist, fallbacks and access "
         "mode via configure_models; "
         "switch_agent_model changes an existing session for subsequent turns. "
         "Before a batch or a long run, check_quota says whether the model's quota "
@@ -960,12 +962,12 @@ async def check_quota(model: str = "") -> str:
     before starting a batch or a long run. The figures can be up to 30 seconds
     old.
     """
-    wanted = model.strip() or controller.model_policy.default
     try:
-        validate_model(wanted)
+        # As at a launch, so that this never clears what a launch refuses.
+        wanted = await controller.select_model(model.strip() or None)
     except ValueError as exc:
         return json.dumps({"ok": False, "error": str(exc)})
-    free: frozenset[str] = frozenset()
+    free: frozenset[str] | None = None
     try:
         catalogue = await controller.model_catalogue()
         free = await controller.free_models()
@@ -974,15 +976,11 @@ async def check_quota(model: str = "") -> str:
             "model prices unavailable: %s", type(exc).__name__
         )
     else:
-        name = wanted.partition("#")[0]
-        provider = name.partition("/")[0]
-        if name not in catalogue and any(
-            item.partition("/")[0] == provider for item in catalogue
-        ):
+        if (name := wanted.partition("#")[0]) not in catalogue:
             return json.dumps(
                 {
                     "ok": False,
-                    "error": f"{provider} has no enabled model {name}; "
+                    "error": f"there is no enabled model {name}; "
                     "look it up with find_models",
                 }
             )
@@ -1064,7 +1062,7 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     subagents: str = "inherit",
     fallback_models: str | None = None,
 ) -> str:
-    """Start a durable OpenCode agent run and wait briefly for useful progress.
+    """Start a durable agent run and wait briefly for useful progress.
 
     Returns JSON with a stable ``run_id``. If the agent completes within ``wait_s``
     (default 42s, max 50s), the response includes ``output_text``. Otherwise it
@@ -1083,6 +1081,10 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     them, ``ask`` makes each one a permission request, ``all`` allows any, and
     comma-separated names (``"explore,general"``) allow only those. Change it
     later with set_agent_subagents.
+
+    A ``codex/...`` model runs in Codex: ``agent`` must be ``plan`` (read-only)
+    or ``build``, ``subagents`` can only be forbidden, and fallback models must
+    be Codex's too.
 
     ``fallback_models`` (comma-separated allowed model IDs, or ``none``)
     replaces the service's fallback chain for this run. A run switches model

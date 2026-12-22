@@ -1,4 +1,5 @@
 """Runs in Codex, through the controller and a stand-in for the app-server."""
+# pyright: reportPrivateUsage=false
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import pytest_asyncio
 
@@ -105,6 +107,13 @@ async def _start(
         task, Path("/tmp"), agent, 0, model=more.pop("model", MODEL), **more
     )
     return controller._runs[snapshot["run_id"]]
+
+
+def _without_opencode_models(controller: OpenCodeController) -> None:
+    """Let OpenCode answer, with an empty model list."""
+    reply = httpx.Response(200, json={"data": []})
+    controller._ensure_server = AsyncMock()  # type: ignore[method-assign]
+    controller._request = AsyncMock(return_value=reply)  # type: ignore[method-assign]
 
 
 async def _until(
@@ -350,14 +359,9 @@ async def test_turning_codex_on_and_off(lab: Lab) -> None:
 
 @pytest.mark.asyncio
 async def test_codexs_models_join_the_list(lab: Lab) -> None:
-    """Unless Codex is off, or cannot be asked."""
+    """Unless Codex is off."""
     controller = await lab.controller()
-
-    async def request(*_: Any, **__: Any) -> Any:  # noqa: ANN401
-        return controller_module.httpx.Response(200, json={"data": []})
-
-    controller._ensure_server = AsyncMock()  # type: ignore[method-assign]
-    controller._request = request  # type: ignore[method-assign]
+    _without_opencode_models(controller)
     models = {item["model"]: item for item in await controller.available_models()}
     assert models["codex/gpt-test"]["enabled"] is True
     assert (await controller.model_catalogue())["codex/gpt-test"] == {"low", "high"}
@@ -366,12 +370,22 @@ async def test_codexs_models_join_the_list(lab: Lab) -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_effort_must_be_one_codex_offers(lab: Lab) -> None:
+    controller = await lab.controller()
+    _without_opencode_models(controller)
+    controller.model_policy.allowed = (OPENCODE_MODEL, "codex/gpt-test")
+    assert await controller.select_model("codex/gpt-test#low") == "codex/gpt-test#low"
+    with pytest.raises(ValueError, match="not advertised"):
+        await controller.select_model("codex/gpt-test#huge")
+
+
+@pytest.mark.asyncio
 async def test_codexs_quota(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
     import server  # noqa: PLC0415
 
     controller = await lab.controller()
     controller.model_policy.fallbacks = (OPENCODE_MODEL,)
-    controller.model_catalogue = AsyncMock(return_value={})  # type: ignore[method-assign]
+    _without_opencode_models(controller)
     monkeypatch.setattr(server, "controller", controller)
     reply = json.loads(await server.check_quota(MODEL))
     assert (reply["status"], reply["quota_of"]) == ("available", "codex")
@@ -389,4 +403,10 @@ async def test_codexs_quota(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
     assert reply["quota"]["weekly"]["limited"] is True
 
     await controller.set_codex(False)
-    assert json.loads(await server.check_quota(MODEL))["status"] == "unknown"
+    assert json.loads(await server.check_quota(MODEL))["ok"] is False
+    controller._request = AsyncMock(  # type: ignore[method-assign]
+        side_effect=httpx.ConnectError("no OpenCode")
+    )
+    controller._catalogue = None
+    reply = json.loads(await server.check_quota(MODEL))
+    assert (reply["status"], reply["quota_unavailable"]) == ("unknown", "Codex is off")
