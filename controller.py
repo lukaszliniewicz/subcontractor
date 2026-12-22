@@ -5244,7 +5244,7 @@ class OpenCodeController:
         observed = _observable_state(run)
         observed_generation = run.change_generation
         loop = asyncio.get_running_loop()
-        while run.phase == "running":
+        while run.phase == "running" and not self._closing:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
@@ -7113,11 +7113,17 @@ class OpenCodeController:
         if process is not None:
             self._publish_state_change()
 
+    def begin_closing(self) -> None:
+        """Start nothing new, and let every waiting call return."""
+        self._closing = True
+        self._publish_state_change()
+        for run in self._runs.values():
+            run.changed.set()
+
     async def close(self) -> None:
         # Stop the service-owned background task *before* holding the startup
         # lock; a monitoring refresh may itself be waiting for that lock.
-        self._closing = True
-        self._publish_state_change()
+        self.begin_closing()
         monitor = self._monitor_task
         pruning = self._prune_task
         self._monitor_task = None
