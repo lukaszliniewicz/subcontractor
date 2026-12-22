@@ -336,6 +336,9 @@ it:
 - `OPENCODE_DB` in the service's own environment decides the file under either
   setting. Two services on one account that both use `separate` need it, or
   they share `subcontractor.db`.
+- Runs saved by a version without this setting name no file and are taken to be
+  in `opencode.db`, whatever `OPENCODE_DB` says. If they are elsewhere, they
+  stay readable but out of reach.
 - A version without this setting ignores runs kept in another file, so rolling
   back hides them but does not harm them.
 

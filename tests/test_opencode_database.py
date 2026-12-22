@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
 
 from controller import (
@@ -199,3 +201,63 @@ async def test_configure_service_sets_the_database(
     assert "next_step" in changed
     saved = json.loads(await server.configure_service())
     assert saved["opencode_database"] == DATABASE_SEPARATE
+
+
+def _expire(tmp_path: Path, *, name_no_file: bool = False) -> None:
+    """Make every saved run old, optionally as earlier versions wrote them."""
+    with sqlite3.connect(tmp_path / "state" / "runs.db") as db:
+        db.execute("UPDATE runs SET updated_at = '2020-01-01 00:00:00'")
+        if name_no_file:
+            db.execute("UPDATE runs SET payload = json_remove(payload, '$.database')")
+
+
+async def _no_sessions(method: str, url: str, **_: Any) -> httpx.Response:  # noqa: ANN401
+    """OpenCode with an empty database."""
+    request = httpx.Request(method, f"http://opencode{url}")
+    if url == "/api/session/active":
+        return httpx.Response(200, json={"data": {}}, request=request)
+    if url.startswith("/api/session/"):
+        response = httpx.Response(404, request=request)
+        message = "not found"
+        raise httpx.HTTPStatusError(message, request=request, response=response)
+    return httpx.Response(200, json={"data": []}, request=request)
+
+
+@pytest.mark.asyncio
+async def test_a_new_opencode_db_does_not_expose_older_runs_to_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not finding their sessions in the new file must not count as deletion."""
+    _add(_controller(tmp_path), "old", phase="completed")
+    _expire(tmp_path, name_no_file=True)
+
+    monkeypatch.setenv("OPENCODE_DB", "subcontractor.db")
+    controller = _controller(tmp_path)
+    controller._request = _no_sessions  # type: ignore[assignment, method-assign]
+    assert controller._elsewhere(controller._runs["run_old"]) is not None
+    assert await controller.prune_expired_runs() == 0
+    assert (await controller.delete_run("run_old"))["ok"] is False
+    assert "run_old" in _controller(tmp_path)._runs
+
+    # The same run, with the file it is taken to be in: retention applies.
+    monkeypatch.delenv("OPENCODE_DB")
+    controller = _controller(tmp_path)
+    controller._request = _no_sessions  # type: ignore[assignment, method-assign]
+    assert await controller.prune_expired_runs() == 1
+
+
+@pytest.mark.asyncio
+async def test_runs_out_of_reach_do_not_hold_up_retention(tmp_path: Path) -> None:
+    """There can be many, and they are the oldest, so they would come first."""
+    controller = _controller(tmp_path)
+    for number in range(25):
+        _add(controller, f"a{number}", phase="completed")
+    await controller.set_opencode_database(DATABASE_SEPARATE)
+    controller = _controller(tmp_path)
+    _add(controller, "z", phase="completed", database=controller._database_in_use)
+    _expire(tmp_path)
+    controller = _controller(tmp_path)
+    controller._request = _no_sessions  # type: ignore[assignment, method-assign]
+    assert await controller.prune_expired_runs() == 1
+    assert "run_z" not in controller._runs
+    assert len(controller._runs) == 25
