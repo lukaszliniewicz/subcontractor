@@ -426,6 +426,10 @@ async def test_create_profile_warns_when_a_rule_reaches_another_server(
     assert "rules for my.docs can also match tools of my_docs_old" in result["warning"]
     assert "tools of my_documents" not in result["warning"]
     assert "tools of docs" not in result["warning"]
+    whole = await _create(
+        server, monkeypatch, tmp_path / "b", reply, read_only=False, mcp=["my_docs"]
+    )
+    assert "rules for my_docs can also match tools of my_docs_old" in whole["warning"]
 
 
 @pytest.mark.asyncio
