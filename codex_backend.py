@@ -44,6 +44,8 @@ _PLAN_INSTRUCTIONS = (
     "files or settings."
 )
 _READ_TIMEOUT_S = 60.0
+# Codex takes several seconds to delete a thread, and does one at a time.
+_DELETE_TIMEOUT_S = 180.0
 _DECISIONS = {"once": "accept", "always": "acceptForSession", "reject": "decline"}
 _OUTCOMES = {
     "completed": "succeeded",
@@ -324,7 +326,11 @@ class _Thread:
         if read_only:
             settings["developerInstructions"] = _PLAN_INSTRUCTIONS
         if self.subagents == "none":
-            settings["config"] = {"features": {"multi_agent": False}}
+            # The feature flag would take precedence over the setting.
+            settings["config"] = {
+                "agents.enabled": False,
+                "features.multi_agent_v2": False,
+            }
         return settings
 
     def info(self) -> dict[str, Any]:
@@ -551,11 +557,17 @@ class CodexBackend:
             self._threads.pop(thread.id, None)
             return {}
         try:
-            await self.client.call("thread/delete", {"threadId": thread.id})
+            await self.client.call(
+                "thread/delete", {"threadId": thread.id}, _DELETE_TIMEOUT_S
+            )
         except CodexError as exc:
             if not _names_no_thread(exc):
                 raise
         self._threads.pop(thread.id, None)
+        for child_id in thread.children:
+            # Codex deletes them as well; ask it again before believing so.
+            if (child := self._threads.get(child_id)) is not None:
+                child.known = child.loaded = False
         return {}
 
     async def _prompt(
@@ -856,7 +868,9 @@ class CodexBackend:
 def _names_no_thread(exc: CodexError) -> bool:
     """Whether Codex says that it has no such thread, or not open."""
     text = exc.message.casefold()
-    return "thread" in text and ("not loaded" in text or "not found" in text)
+    return "thread" in text and any(
+        phrase in text for phrase in ("not loaded", "not found", "no rollout found")
+    )
 
 
 def is_installed(binary: str) -> bool:

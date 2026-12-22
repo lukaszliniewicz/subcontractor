@@ -418,7 +418,7 @@ version 0.179.0.
   confirmed leave the run `cancel_unconfirmed`, with its slot reserved.
   Retry `cancel_agent(run_id)` to recheck the backend.
 - The daemon stores a password in memory, uses password authentication, and listens on an ephemeral loopback port.
-- `opencode serve`, and so every agent, starts without any `OPENCODE_SUBAGENTS_*` variable: agents cannot read this service's state path, allowlist or limits from their environment.
+- `opencode serve` and `codex app-server`, and so every agent, start without any `OPENCODE_SUBAGENTS_*` variable: agents cannot read this service's state path, allowlist or limits from their environment.
 
 ## Configuration
 

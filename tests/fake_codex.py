@@ -199,10 +199,14 @@ def handle(  # noqa: C901, PLR0911, PLR0912
         case "thread/delete":
             path = HOME / f"{params['threadId']}.json"
             if not path.exists():
-                message = f"thread not loaded: {params['threadId']}"
+                message = f"no rollout found for thread id {params['threadId']}"
                 raise Refused(message)
             path.unlink()
-            OPEN.pop(params["threadId"], None)
+            # Its subagents' threads go with it.
+            for other in HOME.glob("*-*.json"):
+                saved = json.loads(other.read_text())
+                if saved.get("parentThreadId") == params["threadId"]:
+                    other.unlink()
             return {}, None
         case "turn/start":
             thread = opened(params)
@@ -248,6 +252,8 @@ def main() -> None:
             continue
         if "id" not in message:
             continue
+        if message["method"] == "initialize":
+            log("environment", sorted(os.environ))
         log(message["method"], message.get("params"))
         try:
             result, then = handle(message["method"], message.get("params") or {})

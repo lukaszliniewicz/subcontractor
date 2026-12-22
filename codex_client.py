@@ -92,6 +92,12 @@ class CodexClient:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                # Agents must not read this service's settings.
+                env={
+                    name: value
+                    for name, value in os.environ.items()
+                    if not name.startswith("OPENCODE_SUBAGENTS_")
+                },
                 limit=_MAX_LINE_BYTES,
                 start_new_session=True,
             )

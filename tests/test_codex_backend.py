@@ -285,7 +285,7 @@ async def test_subagents_of_codex(lab: Lab) -> None:
 
     await _finished(controller, await _start(controller, "say x", subagents="none"))
     alone = lab.calls("thread/start")[-1]
-    assert alone["config"] == {"features": {"multi_agent": False}}
+    assert alone["config"]["agents.enabled"] is False
 
 
 @pytest.mark.asyncio
@@ -343,6 +343,17 @@ async def test_what_codex_runs_cannot_be_given(lab: Lab) -> None:
     await controller.message(run.run_id, "say y", "queue")
     await _finished(controller, run)
     assert lab.calls("turn/start")[-1]["effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_agents_cannot_read_the_services_settings(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENCODE_SUBAGENTS_STATE_PATH", "/private")
+    await lab.controller()
+    (names,) = lab.calls("environment")
+    assert "FAKE_CODEX_HOME" in names
+    assert "OPENCODE_SUBAGENTS_STATE_PATH" not in names
 
 
 @pytest.mark.asyncio
