@@ -72,16 +72,37 @@ class CodexClient:
         )
 
     async def call(
-        self, method: str, params: dict[str, Any] | None = None, limit_s: float = 60.0
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        limit_s: float = 60.0,
+        *,
+        vital: bool = False,
     ) -> dict[str, Any]:
-        """Send one request and return its result, starting Codex if needed."""
+        """Send one request and return its result, starting Codex if needed.
+
+        A ``vital`` one that is not answered in time means that Codex hangs. It
+        is stopped then, so that the request cannot take effect later.
+        """
         async with self._start_lock:
             if self._closed:
                 message = "Codex backend is closed"
                 raise httpx.ConnectError(message)
             if not self.running:
                 await self._start()
-        return await self._call(method, params, limit_s)
+        try:
+            return await self._call(method, params, limit_s)
+        except httpx.ReadTimeout:
+            if vital:
+                await self._kill()
+            raise
+
+    async def _kill(self) -> None:
+        """Stop a hanging process; the reader tells everyone who waits for it."""
+        process, reader = self._process, self._reader
+        if process is not None and reader is not None:
+            self._signal(process, signal.SIGKILL)
+            await asyncio.wait({reader}, timeout=5.0)
 
     async def _start(self) -> None:
         await self._stop()

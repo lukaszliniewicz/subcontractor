@@ -42,6 +42,7 @@ from codex_backend import (
     CodexBackend,
     handles,
     is_codex_model,
+    is_codex_refusal,
     is_codex_session,
     is_installed,
 )
@@ -198,6 +199,8 @@ _PRUNE_INTERVAL_S = 3600.0
 _PRUNE_BATCH_LIMIT = 20
 _PRUNE_INSPECT_CONCURRENCY = 8
 _PRUNE_OPENCODE_TIMEOUT_S = 60.0
+# Codex needs several seconds for each session.
+_PRUNE_CODEX_TIMEOUT_S = 240.0
 _PRUNABLE_PHASES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 # Phases in which a run is still live: polled by the monitor, holding its
 # concurrency slot and its profile.
@@ -735,6 +738,8 @@ def _free_port() -> int:
 def _describe_error(exc: BaseException) -> str:
     """Name an exception even when its message is empty, as httpx timeouts are."""
     if isinstance(exc, httpx.HTTPStatusError):
+        if is_codex_refusal(exc):
+            return str(exc)
         return f"HTTPStatusError: HTTP {exc.response.status_code}"
     detail = str(exc).strip()
     return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
@@ -1321,6 +1326,13 @@ def _saved_ids(value: object) -> set[str]:
         for item in items[-_MAX_COMPACTION_IDS:]
         if isinstance(item, str) and len(item) <= _MAX_ID_CHARS
     }
+
+
+def _prune_limit_s(run: RunState) -> float:
+    """How long deleting a run's sessions may take."""
+    if is_codex_session(run.session_id):
+        return _PRUNE_CODEX_TIMEOUT_S
+    return _PRUNE_OPENCODE_TIMEOUT_S
 
 
 def _certainly_not_applied(exc: ValueError | httpx.HTTPError) -> bool:
@@ -2026,6 +2038,8 @@ class OpenCodeController:
                 run.output_base += dropped
             self._runs[run.run_id] = run
             if is_codex_session(run.session_id):
+                # Nothing that was still to come has outlived the old process.
+                run.awaiting_fresh_idle = False
                 self._codex.adopt(
                     run.session_id,
                     directory=str(run.directory),
@@ -2275,7 +2289,7 @@ class OpenCodeController:
     async def _prune_opencode_run(self, run: RunState) -> bool:
         """Delete only a verified idle MCP-owned OpenCode session tree."""
         try:
-            async with asyncio.timeout(_PRUNE_OPENCODE_TIMEOUT_S):
+            async with asyncio.timeout(_prune_limit_s(run)):
                 return await self._prune_opencode_verified(run)
         except TimeoutError:
             logging.getLogger(__name__).warning(
@@ -3551,6 +3565,9 @@ class OpenCodeController:
                 return children, False
             items = [_as_dict(item) for item in _as_list(raw)]
             children.extend(items)
+            if is_codex_session(parent_id):
+                # Codex's come all at once.
+                return children, True
             next_cursor = _as_dict(data.get("cursor")).get("next")
             if not next_cursor:
                 # If cursor.next is absent, only a shorter-than-requested page
@@ -4165,7 +4182,12 @@ class OpenCodeController:
                 if message_type == "assistant":
                     if is_new:
                         run.assistant_steps += 1
-                    for tool_event in _tool_events_from_message(message):
+                    tool_events = _tool_events_from_message(message)
+                    if in_codex := is_codex_session(run.session_id):
+                        # A turn is one growing message there, with any number
+                        # of calls: stay well within the states that are kept.
+                        tool_events = tool_events[-_MAX_TOOL_STATES // 2 :]
+                    for tool_event in tool_events:
                         call_id = tool_event.get("call_id")
                         if not isinstance(call_id, str):
                             if is_new:
@@ -4176,7 +4198,8 @@ class OpenCodeController:
                         tool_status = str(tool_event.get("status"))
                         old_status = run.tool_states.get(tool_key)
                         if is_new or (
-                            old_status is not None and old_status != tool_status
+                            old_status != tool_status
+                            and (old_status is not None or in_codex)
                         ):
                             self._record(run, "tool", tool_event)
                             changed = True
@@ -4195,7 +4218,11 @@ class OpenCodeController:
                         # Older saved runs did not record partial message content.
                         # Establish a baseline instead of duplicating their output.
                         run.assistant_texts[message_id] = chunk
-                    elif chunk != previous:
+                    elif previous is not None and previous.startswith(chunk):
+                        # Nothing new, or less than before: text that was still
+                        # streaming when the backend stopped is not saved.
+                        pass
+                    else:
                         if previous is not None and chunk.startswith(previous):
                             suffix = chunk[len(previous) :]
                             continued = run.last_output_message_id == message_id
@@ -4602,6 +4629,8 @@ class OpenCodeController:
             recent = run.compaction_steps[-_COMPACTION_LOOP_COUNT:]
             if (
                 not run.compaction_loop
+                # A whole turn is one step there, however much happens in it.
+                and not is_codex_session(run.session_id)
                 and len(recent) == _COMPACTION_LOOP_COUNT
                 and recent[-1] - recent[0] <= _COMPACTION_LOOP_STEPS
             ):
@@ -5523,12 +5552,14 @@ class OpenCodeController:
                     run.completion_admission_confirmed = True
                 self._record(run, f"message.{delivery}", {"text": text[:500]})
                 self._notify(run)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
-            # No native HTTP request was dispatched: restore the prior turn's
-            # completion fence and allow a previously completed profile to
-            # release when the dispatch ticket drains.
+        except Exception as exc:
             async with run.control_lock:
-                if dispatch_generation == run.completion_dispatch_generation:
+                if dispatch_generation != run.completion_dispatch_generation:
+                    raise
+                if _prompt_never_admitted(exc):
+                    # Not sent, or refused: restore the prior turn's completion
+                    # fence and allow a previously completed profile to release
+                    # when the dispatch ticket drains.
                     (
                         run.phase,
                         run.awaiting_fresh_idle,
@@ -5539,21 +5570,14 @@ class OpenCodeController:
                         run.admitted_user_message_id,
                         run.admitted_user_message_time,
                     ) = prior_completion
-                    run.warning = f"prompt was not dispatched: {type(exc).__name__}"
-                    self._record(
-                        run,
-                        "prompt.not_dispatched",
-                        {"error_type": type(exc).__name__, "delivery": delivery},
-                    )
-                    self._notify(run)
-            raise
-        except Exception as exc:
-            # HTTP 5xx / timeout after connection can be ambiguous: OpenCode
-            # may have accepted the prompt before its response was lost.
-            # Keep the lease, but permit new user+idle events *after* this
-            # attempt to establish eventual native completion.
-            async with run.control_lock:
-                if dispatch_generation == run.completion_dispatch_generation:
+                    run.warning = f"prompt was not dispatched: {_describe_error(exc)}"
+                    event = "prompt.not_dispatched"
+                else:
+                    # HTTP 5xx / timeout after connection can be ambiguous: the
+                    # backend may have accepted the prompt before its response
+                    # was lost. Keep the lease, but permit new user+idle events
+                    # *after* this attempt to establish eventual native
+                    # completion.
                     run.completion_admission_confirmed = True
                     run.latest_admission_time = max(
                         run.latest_admission_time or 0.0, attempt_boundary
@@ -5562,12 +5586,13 @@ class OpenCodeController:
                         f"prompt submission uncertain: {type(exc).__name__}; "
                         "verify native session before clearing its profile"
                     )
-                    self._record(
-                        run,
-                        "prompt.submission_uncertain",
-                        {"error_type": type(exc).__name__, "delivery": delivery},
-                    )
-                    self._notify(run)
+                    event = "prompt.submission_uncertain"
+                self._record(
+                    run,
+                    event,
+                    {"error_type": type(exc).__name__, "delivery": delivery},
+                )
+                self._notify(run)
             raise
         finally:
             # The ticket fences backend dispatch only. An informational poll
@@ -6398,9 +6423,10 @@ class OpenCodeController:
         while True:
             records, catalogue = await self._read_model_records()
             loaded = {model.partition("/")[0] for model in catalogue}
-            expected = {model.partition("/")[0] for model in self.model_policy.allowed}
-            if not self.codex_enabled:
-                expected.discard(CODEX_PROVIDER)
+            # Waiting for OpenCode does not bring Codex's.
+            expected = {
+                model.partition("/")[0] for model in self.model_policy.allowed
+            } - {CODEX_PROVIDER}
             missing = tuple(sorted(expected - loaded))
             if not missing or time.monotonic() >= deadline:
                 break
@@ -6413,7 +6439,9 @@ class OpenCodeController:
             if model.partition("/")[0] not in loaded
         }
         self._catalogue_expires_at = time.monotonic() + (
-            _CATALOGUE_INCOMPLETE_TTL_S if missing else self.catalogue_ttl_s
+            _CATALOGUE_INCOMPLETE_TTL_S
+            if missing or (self.codex_enabled and CODEX_PROVIDER not in loaded)
+            else self.catalogue_ttl_s
         )
         self.catalogue_missing_providers = missing
         return records
@@ -6806,7 +6834,7 @@ class OpenCodeController:
         sessions = run.all_sessions
         try:
             try:
-                async with asyncio.timeout(_PRUNE_OPENCODE_TIMEOUT_S):
+                async with asyncio.timeout(_prune_limit_s(run)):
                     deleted = await self._prune_opencode_verified(run)
             except TimeoutError:
                 return {
@@ -6814,7 +6842,7 @@ class OpenCodeController:
                     "run_id": run_id,
                     "status": run.phase,
                     "error": (
-                        f"OpenCode did not finish within {_PRUNE_OPENCODE_TIMEOUT_S:.0f}"
+                        f"the deletion did not finish within {_prune_limit_s(run):.0f}"
                         " s; some sessions may already be gone. The run record is "
                         "kept: repeat the deletion"
                     ),

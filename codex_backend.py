@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import secrets
 import shutil
@@ -49,6 +50,8 @@ _PLAN_INSTRUCTIONS = (
     "files or settings."
 )
 _READ_TIMEOUT_S = 60.0
+# How long a look at the model list, which covers OpenCode's too, waits for Codex.
+_LISTING_WAIT_S = 5.0
 # Codex takes several seconds to delete a thread, and does one at a time.
 _DELETE_TIMEOUT_S = 180.0
 _DECISIONS = {"once": "accept", "always": "acceptForSession", "reject": "decline"}
@@ -91,6 +94,8 @@ _SERVER_ERRORS = frozenset(
     }
 )
 _BAD_GATEWAY = 502
+# The address that replies and errors from here carry.
+_HOST = "codex"
 # Streamed text: the kind of item it belongs to, and where it is collected.
 _DELTAS = {
     "item/agentMessage/delta": ("agentMessage", "text"),
@@ -99,9 +104,18 @@ _DELTAS = {
 }
 
 
+class _NotFoundError(Exception):
+    """There is no such session, prompt or approval."""
+
+
 def is_codex_session(session_id: object) -> bool:
     """Whether a session ID names a Codex thread."""
     return isinstance(session_id, str) and session_id.startswith(SESSION_PREFIX)
+
+
+def is_codex_refusal(exc: httpx.HTTPStatusError) -> bool:
+    """Whether an error came from Codex, whose message can be shown."""
+    return exc.request.url.host == _HOST
 
 
 def is_codex_model(model: str) -> bool:
@@ -128,7 +142,8 @@ def _list(value: object) -> list[Any]:
 
 
 def _now_ms() -> float:
-    return time.time() * 1000
+    # Rounded up, as the controller does with the moment before a request.
+    return float(math.ceil(time.time() * 1000))
 
 
 def _time_id() -> str:
@@ -290,7 +305,8 @@ class _Thread:
     directory: str = ""
     model: str = ""
     effort: str | None = None
-    agent: str = "build"
+    # The one with the fewest rights, until it is known.
+    agent: str = "plan"
     subagents: str = "inherit"
     parent: str | None = None
     title: str = ""
@@ -320,7 +336,7 @@ class _Thread:
 
     def settings(self, mcp_servers: Iterable[str]) -> dict[str, Any]:
         """How Codex is to run this thread's agent, without ``mcp_servers``."""
-        read_only = self.agent == "plan"
+        read_only = self.agent != "build"
         settings: dict[str, Any] = {
             "cwd": self.directory,
             "sandbox": "read-only" if read_only else "workspace-write",
@@ -398,6 +414,9 @@ class CodexBackend:
         )
         self._threads: dict[str, _Thread] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._listing: asyncio.Task[list[dict[str, Any]]] | None = None
+        self._models: list[dict[str, Any]] = []
+        self._default_efforts: dict[str, str] = {}
 
     # -- what the controller calls ----------------------------------------
 
@@ -420,11 +439,38 @@ class CodexBackend:
         }
 
     async def models(self) -> list[dict[str, Any]]:
-        """Codex's models in the form of OpenCode's model list."""
+        """Codex's models in the form of OpenCode's model list.
+
+        A slow Codex is waited for once, briefly; until it answers, the last
+        known list has to do.
+        """
+        waiting = self._listing is not None and not self._listing.done()
+        if self._listing is None or not waiting:
+            self._listing = asyncio.create_task(self._list_models())
+            self._listing.add_done_callback(_outcome)
+        await asyncio.wait({self._listing}, timeout=0 if waiting else _LISTING_WAIT_S)
+        if not self._listing.done():
+            message = "Codex has not answered yet"
+            error: BaseException | None = httpx.ReadTimeout(message)
+        elif (error := _outcome(self._listing)) is None:
+            self._models = self._listing.result()
+        if error is not None and not self._models:
+            raise error
+        return self._models
+
+    async def _list_models(self) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
         cursor: str | None = None
         while True:
             page = await self._read("model/list", {"cursor": cursor} if cursor else {})
+            listed = [_dict(item) for item in _list(page.get("data"))]
+            self._default_efforts.update(
+                {
+                    str(item.get("id")): str(item["defaultReasoningEffort"])
+                    for item in listed
+                    if item.get("defaultReasoningEffort")
+                }
+            )
             records.extend(
                 {
                     "providerID": CODEX_PROVIDER,
@@ -441,7 +487,7 @@ class CodexBackend:
                         "input": _list(item.get("inputModalities")),
                     },
                 }
-                for item in map(_dict, _list(page.get("data")))
+                for item in listed
             )
             following = page.get("nextCursor")
             if not isinstance(following, str) or following == cursor:
@@ -461,25 +507,28 @@ class CodexBackend:
         params: dict[str, str] | None = None,
     ) -> httpx.Response:
         """Answer one session request, raising what an HTTP client would."""
-        request = httpx.Request(method, f"http://codex{path}")
+        request = httpx.Request(method, f"http://{_HOST}{path}")
         try:
             data = await self._route(method, path, body or {}, params or {})
-            response = httpx.Response(200, json={"data": data}, request=request)
-        except KeyError:
-            response = httpx.Response(404, request=request)
+        except _NotFoundError as exc:
+            status, message = 404, f"Codex has no such thing: {exc}"
         except CodexError as exc:
             # Codex refused, so nothing has happened.
-            response = httpx.Response(
-                400, json={"message": exc.message}, request=request
-            )
-        response.raise_for_status()
-        return response
+            status, message = 400, f"Codex refused: {exc.message}"
+        else:
+            return httpx.Response(200, json={"data": data}, request=request)
+        raise httpx.HTTPStatusError(
+            message, request=request, response=httpx.Response(status, request=request)
+        )
 
     async def close(self) -> None:
         """Stop Codex and whatever is still being sent."""
-        for task in self._tasks:
+        tasks: list[asyncio.Task[Any]] = [*self._tasks]
+        if self._listing is not None:
+            tasks.append(self._listing)
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self.client.close()
 
     # -- routes -----------------------------------------------------------
@@ -493,7 +542,7 @@ class CodexBackend:
             return await self._children(params["parentID"])
         found = _SESSION_ROUTE.fullmatch(path)
         if found is None:
-            raise KeyError(path)
+            raise _NotFoundError(path)
         session_id, part, item = found.groups()
         match method, part:
             case "DELETE", None:
@@ -529,15 +578,17 @@ class CodexBackend:
                     await self._known(session_id), body["text"], body["delivery"]
                 )
             case _:
-                raise KeyError(path)
+                raise _NotFoundError(path)
 
     async def _children(self, session_id: str) -> list[dict[str, Any]]:
         parent = await self._known(session_id)
         children: list[dict[str, Any]] = []
         for child in parent.children:
             # Codex may have dropped one, which leaves nothing to look after.
-            with contextlib.suppress(KeyError):
-                children.append((await self._known(child)).info())
+            with contextlib.suppress(_NotFoundError):
+                known = await self._known(child)
+                if known.parent == parent.id:
+                    children.append(known.info())
         return children
 
     async def _create(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -553,7 +604,9 @@ class CodexBackend:
             loaded=True,
             known=True,
         )
-        started = await self.client.call("thread/start", await self._settings(draft))
+        started = await self.client.call(
+            "thread/start", await self._settings(draft), vital=True
+        )
         draft.id = str(_dict(started.get("thread"))["id"])
         self._threads[draft.id] = draft
         return draft.info()
@@ -606,13 +659,24 @@ class CodexBackend:
                     "clientUserMessageId": entry["id"],
                     "input": [{"type": "text", "text": entry["text"]}],
                 },
+                vital=True,
             )
         except CodexError:
             turn.prompts.remove(entry)
             return False
+        except httpx.ConnectError:
+            turn.prompts.remove(entry)
+            raise
+        except httpx.HTTPError:
+            # Codex has stopped, and the turn has ended with the prompt in it.
+            return True
         return True
 
     async def _start_turn(self, thread: _Thread, entry: dict[str, Any]) -> None:
+        """Start a turn with a prompt; raises only if nothing has come of it."""
+        if thread.effort is None and thread.model not in self._default_efforts:
+            with contextlib.suppress(httpx.HTTPError, CodexError):
+                await self.models()
         params: dict[str, Any] = {
             "threadId": thread.id,
             "clientUserMessageId": entry["id"],
@@ -620,24 +684,42 @@ class CodexBackend:
         }
         if thread.model:
             params["model"] = thread.model
-        if thread.effort:
-            params["effort"] = thread.effort
+        # Codex keeps the last effort it was given, so one is always named.
+        if effort := thread.effort or self._default_efforts.get(thread.model):
+            params["effort"] = effort
         if not thread.loaded:
             await self._resume(thread)
         try:
-            started = await self.client.call("turn/start", params)
-        except CodexError as exc:
-            if not _names_no_thread(exc):
-                raise
-            # Codex closes threads that nobody has used for a while.
-            await self._resume(thread)
-            started = await self.client.call("turn/start", params)
+            try:
+                started = await self.client.call("turn/start", params, vital=True)
+            except CodexError as exc:
+                if not _names_no_thread(exc):
+                    raise
+                # Codex closes threads that nobody has used for a while.
+                await self._resume(thread)
+                started = await self.client.call("turn/start", params, vital=True)
+        except httpx.ConnectError:
+            raise
+        except httpx.HTTPError as exc:
+            # Codex has stopped, so nothing can come of the prompt any more.
+            self._fail(thread, entry, str(exc))
+            return
         turn = thread.turn(str(_dict(started.get("turn"))["id"]))
         turn.started_ms = entry["created"]
         turn.prompts = [
             entry,
             *(item for item in turn.prompts if item["id"] != entry["id"]),
         ]
+
+    @staticmethod
+    def _fail(thread: _Thread, entry: dict[str, Any], reason: str) -> None:
+        """Show an accepted prompt that got no turn as one that failed."""
+        prompts = [item["id"] for turn in thread.turns for item in turn.prompts]
+        if entry["id"] in prompts:
+            return
+        turn = _Turn(_time_id(), entry["created"], prompts=[entry])
+        turn.end("failed", {"message": f"the prompt was not started: {reason}"})
+        thread.turns.append(turn)
 
     async def _settings(self, thread: _Thread) -> dict[str, Any]:
         """Return the thread's settings, for the configuration of its folder."""
@@ -649,37 +731,40 @@ class CodexBackend:
         if not isinstance(config, dict) or not isinstance(servers, dict | None):
             # This must not pass for a configuration without servers.
             error = {"message": "Codex's configuration has an unknown form"}
-            raise CodexError("config/read", error)
-        return thread.settings(_dict(servers))
+            method = "config/read"
+            raise CodexError(method, error)
+        return thread.settings(cast("dict[str, Any]", servers or {}))
 
     async def _resume(self, thread: _Thread) -> None:
-        await self.client.call(
-            "thread/resume",
-            {
-                "threadId": thread.id,
-                "excludeTurns": True,
-                **await self._settings(thread),
-            },
-        )
+        try:
+            await self.client.call(
+                "thread/resume",
+                {
+                    "threadId": thread.id,
+                    "excludeTurns": True,
+                    **await self._settings(thread),
+                },
+                vital=True,
+            )
+        except httpx.HTTPError as exc:
+            # Whatever happened, no prompt was sent.
+            message = f"Codex could not open the thread: {exc}"
+            raise httpx.ConnectError(message) from exc
         thread.loaded = True
 
     async def _start_queued(self, thread: _Thread) -> None:
         """Start the next waiting prompt once the turn before it has ended."""
         async with thread.lock:
-            if thread.active_turn is not None or not thread.queue:
-                return
-            # It stays in the queue until its turn exists: a thread with
-            # neither would look finished.
-            entry = thread.queue[0]
-            try:
-                await self._start_turn(thread, entry)
-            except (CodexError, httpx.HTTPError) as exc:
-                # It was accepted, so its failure has to show as a turn's.
-                turn = _Turn(_time_id(), entry["created"], prompts=[entry])
-                turn.end("failed", {"message": f"the prompt was not started: {exc}"})
-                thread.turns.append(turn)
-            if entry in thread.queue:
-                thread.queue.remove(entry)
+            while thread.queue and thread.active_turn is None:
+                # It stays in the queue until its turn exists: a thread with
+                # neither would look finished.
+                entry = thread.queue[0]
+                try:
+                    await self._start_turn(thread, entry)
+                except (CodexError, httpx.HTTPError) as exc:
+                    self._fail(thread, entry, str(exc))
+                if entry in thread.queue:
+                    thread.queue.remove(entry)
 
     @staticmethod
     async def _withdraw(thread: _Thread, prompt_id: str) -> dict[str, Any]:
@@ -687,7 +772,7 @@ class CodexBackend:
         async with thread.lock:
             kept = [entry for entry in thread.queue if entry["id"] != prompt_id]
             if len(kept) == len(thread.queue):
-                raise KeyError(prompt_id)
+                raise _NotFoundError(prompt_id)
             thread.queue = kept
         return {}
 
@@ -698,7 +783,9 @@ class CodexBackend:
             return False
         try:
             await self.client.call(
-                "turn/interrupt", {"threadId": thread.id, "turnId": turn.id}
+                "turn/interrupt",
+                {"threadId": thread.id, "turnId": turn.id},
+                vital=True,
             )
         except CodexError:
             if turn.active:
@@ -710,7 +797,9 @@ class CodexBackend:
         self, session_id: str, approval_id: str, body: dict[str, Any]
     ) -> dict[str, Any]:
         thread = await self._known(session_id)
-        entry = thread.approvals.pop(approval_id)
+        entry = thread.approvals.pop(approval_id, None)
+        if entry is None:
+            raise _NotFoundError(approval_id)
         decision = _DECISIONS[str(body.get("decision"))]
         self.client.answer(entry["request"], {"decision": decision})
         return {}
@@ -733,8 +822,9 @@ class CodexBackend:
                     )
                 except CodexError as exc:
                     if _names_no_thread(exc):
-                        self._threads.pop(thread.id, None)
-                        raise KeyError(session_id) from exc
+                        # What is known of it stays: Codex may have it again.
+                        thread.turns.clear()
+                        raise _NotFoundError(session_id) from exc
                     raise
                 self._restore(thread, _dict(reply.get("thread")))
         return thread
@@ -742,7 +832,8 @@ class CodexBackend:
     def _restore(self, thread: _Thread, saved: dict[str, Any]) -> None:
         thread.directory = thread.directory or str(saved.get("cwd") or "")
         thread.model = thread.model or str(saved.get("model") or "")
-        thread.parent = thread.parent or saved.get("parentThreadId")
+        if "parentThreadId" in saved:
+            thread.parent = saved["parentThreadId"]
         thread.created_ms = float(saved.get("createdAt") or 0) * 1000
         live = {turn.id for turn in thread.turns}
         past: list[_Turn] = []
@@ -767,7 +858,13 @@ class CodexBackend:
         thread.known = True
 
     def _observe_children(self, thread: _Thread, item: dict[str, Any]) -> None:
-        """Note the subagents an item names."""
+        """Note the subagents an item says were started.
+
+        Others name threads as well, such as a message to a sibling, to the
+        parent or to a thread that has nothing to do with this one.
+        """
+        if item.get("kind") != "started" and item.get("tool") != "spawnAgent":
+            return
         ids = [item.get("agentThreadId"), *_list(item.get("receiverThreadIds"))]
         for child_id in ids:
             if not isinstance(child_id, str) or child_id in {thread.id, thread.parent}:
@@ -846,7 +943,13 @@ class CodexBackend:
                 "sessionID": SESSION_PREFIX + thread.id,
                 "action": actions[method],
             }
-            for key in ("command", "cwd", "reason", "grantRoot"):
+            for key in (
+                "command",
+                "cwd",
+                "reason",
+                "grantRoot",
+                "networkApprovalContext",
+            ):
                 if params.get(key):
                     shown[key] = params[key]
             changed = _dict(
@@ -871,9 +974,11 @@ class CodexBackend:
         for thread in self._threads.values():
             thread.loaded = False
             thread.approvals.clear()
-            thread.queue.clear()
             if (turn := thread.active_turn) is not None:
                 turn.end("interrupted")
+            for entry in thread.queue:
+                self._fail(thread, entry, "Codex stopped")
+            thread.queue.clear()
 
     # -- helpers ----------------------------------------------------------
 
@@ -889,6 +994,11 @@ class CodexBackend:
         self._tasks.discard(task)
         if not task.cancelled() and (exc := task.exception()) is not None:
             logging.getLogger(__name__).error("Codex task failed", exc_info=exc)
+
+
+def _outcome(task: asyncio.Task[Any]) -> BaseException | None:
+    """Return what a finished task failed with, which also marks it as seen."""
+    return asyncio.CancelledError() if task.cancelled() else task.exception()
 
 
 def _names_no_thread(exc: CodexError) -> bool:

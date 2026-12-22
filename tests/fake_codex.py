@@ -87,7 +87,9 @@ def answer(thread: dict[str, Any], turn: dict[str, Any], text: str) -> None:
     item(thread, turn, type="agentMessage", text=text)
 
 
-def play(thread: dict[str, Any], turn: dict[str, Any], prompt: str) -> None:
+def play(  # noqa: C901, PLR0912 - one branch per word
+    thread: dict[str, Any], turn: dict[str, Any], prompt: str
+) -> None:
     """Act out a turn as its prompt says."""
     word, _, rest = prompt.partition(" ")
     if word == "say":
@@ -108,6 +110,7 @@ def play(thread: dict[str, Any], turn: dict[str, Any], prompt: str) -> None:
                     "command": "touch x",
                     "cwd": thread["cwd"],
                     "reason": "outside the sandbox",
+                    "networkApprovalContext": {"host": "example.org"},
                 },
             }
         )
@@ -118,6 +121,55 @@ def play(thread: dict[str, Any], turn: dict[str, Any], prompt: str) -> None:
             "failed",
             {"message": f"it went wrong: {rest}", "codexErrorInfo": rest},
         )
+    elif word == "meddle":
+        # Naming a thread does not make it a subagent.
+        item(
+            thread,
+            turn,
+            type="collabAgentToolCall",
+            tool="sendInput",
+            status="failed",
+            receiverThreadIds=[rest],
+        )
+        item(
+            thread,
+            turn,
+            type="subAgentActivity",
+            kind="interacted",
+            agentThreadId=rest,
+        )
+        end(thread, turn, "completed")
+    elif word == "crowd":
+        for _ in range(int(rest)):
+            child = {"id": new_id(), "turns": [], "parentThreadId": thread["id"]}
+            save({**child, "cwd": thread["cwd"]})
+            item(
+                thread,
+                turn,
+                type="subAgentActivity",
+                kind="started",
+                agentThreadId=child["id"],
+            )
+        end(thread, turn, "completed")
+    elif word == "compact":
+        for _ in range(3):
+            item(thread, turn, type="contextCompaction")
+        answer(thread, turn, "done")
+        end(thread, turn, "completed")
+    elif word == "work":
+        # A finished text, which is saved, and one that still streams.
+        answer(thread, turn, "saved")
+        save(thread)
+        notify(
+            "item/agentMessage/delta",
+            threadId=thread["id"],
+            turnId=turn["id"],
+            itemId="item_9",
+            delta="streaming",
+        )
+    elif word == "run":
+        # Joins the turn it steers.
+        item(thread, turn, type="commandExecution", command=rest, status="completed")
     elif word == "die":
         save(thread)
         sys.exit(1)
@@ -164,6 +216,11 @@ def begin(thread: dict[str, Any], prompt: str, client_id: str) -> dict[str, Any]
     return turn
 
 
+def listed(name: str) -> list[str]:
+    path = HOME / name
+    return path.read_text().split() if path.exists() else []
+
+
 class Refused(Exception):  # noqa: N818
     """A request that Codex answers with an error."""
 
@@ -180,6 +237,9 @@ def handle(  # noqa: C901, PLR0911, PLR0912
     method: str, params: dict[str, Any]
 ) -> tuple[object, Any]:
     """Return the result, and what is to happen once it has been sent."""
+    if method in listed("refuse"):
+        refusal = "refused for the test"
+        raise Refused(refusal)
     match method:
         case "thread/start":
             thread: dict[str, Any] = {"id": new_id(), "turns": []}
@@ -233,6 +293,7 @@ def handle(  # noqa: C901, PLR0911, PLR0912
                 "hidden": False,
             }
             model.update(supportedReasoningEfforts=efforts, inputModalities=["text"])
+            model["defaultReasoningEffort"] = "low"
             return {"data": [model], "nextCursor": None}, None
         case "config/read":
             return {"config": {"mcp_servers": {"mail": {"url": params["cwd"]}}}}, None
@@ -257,6 +318,9 @@ def main() -> None:
         if message["method"] == "initialize":
             log("environment", sorted(os.environ))
         log(message["method"], message.get("params"))
+        # Methods named in these files are refused, or never answered.
+        if message["method"] in listed("hang"):
+            continue
         try:
             result, then = handle(message["method"], message.get("params") or {})
         except Refused as exc:

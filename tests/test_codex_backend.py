@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import sqlite3
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+import codex_backend
 import controller as controller_module
 from controller import OpenCodeController, RunState
 
@@ -81,6 +83,10 @@ class Lab:
         lines = (self.home / "calls.jsonl").read_text().splitlines()
         return [params for name, params in map(json.loads, lines) if name == method]
 
+    def make(self, name: str, *methods: str) -> None:
+        """Let Codex ``hang`` at, or ``refuse``, these methods from now on."""
+        (self.home / name).write_text(" ".join(methods))
+
     def threads(self) -> int:
         """Count the threads that Codex has saved."""
         return sum(path.stem != "limits" for path in self.home.glob("*.json"))
@@ -114,6 +120,16 @@ def _without_opencode_models(controller: OpenCodeController) -> None:
     reply = httpx.Response(200, json={"data": []})
     controller._ensure_server = AsyncMock()  # type: ignore[method-assign]
     controller._request = AsyncMock(return_value=reply)  # type: ignore[method-assign]
+
+
+async def _kill(controller: OpenCodeController) -> None:
+    """End Codex, and wait until that is known."""
+    process = controller._codex.client._process
+    assert process is not None
+    process.kill()
+    reader = controller._codex.client._reader
+    assert reader is not None
+    await asyncio.wait({reader}, timeout=5)
 
 
 async def _until(
@@ -198,6 +214,7 @@ async def test_an_approval_is_a_permission(
     ((permission_id, permission),) = run.pending_permissions.items()
     assert permission["action"] == "shell"
     assert permission["command"] == "touch x"
+    assert permission["networkApprovalContext"] == {"host": "example.org"}
     reply = await controller.reply_permission(run.run_id, permission_id, response)
     assert reply["ok"] is True
     await _finished(controller, run)
@@ -277,6 +294,142 @@ async def test_codex_dies_and_the_run_goes_on(lab: Lab) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_waiting_prompt_fails_with_codex(lab: Lab) -> None:
+    controller = await lab.controller()
+    run = await _start(controller, "wait")
+    await _until(controller, run, lambda: run.result == "working")
+    await controller.message(run.run_id, "say never", "queue")
+    await _kill(controller)
+    await _finished(controller, run)
+    assert run.phase == "failed"
+    assert "prompt was not started" in str(run.error)
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_prompt_is_lost_with_the_service(lab: Lab) -> None:
+    """The run says that it was interrupted instead of waiting for ever."""
+    before = await lab.controller()
+    run = await _start(before, "wait")
+    await _until(before, run, lambda: run.result == "working")
+    await before.message(run.run_id, "say never", "queue")
+    await before.close()
+    controller = await lab.controller()
+    snapshot = await controller.wait(run.run_id, wait_seconds=1, until="attention")
+    assert snapshot["status"] == "interrupted"
+
+
+@pytest.mark.asyncio
+async def test_an_answered_run_ends_with_the_service(lab: Lab) -> None:
+    before = await lab.controller()
+    run = await _start(before, "ask")
+    await _until(before, run, lambda: run.phase == "needs_permission")
+    # The stand-in is to answer, but not to end the turn.
+    process = before._codex.client._process
+    assert process is not None
+    process.send_signal(signal.SIGSTOP)
+    await before.reply_permission(
+        run.run_id, next(iter(run.pending_permissions)), "once"
+    )
+    process.send_signal(signal.SIGCONT)
+    process.kill()
+    await before.close()
+    controller = await lab.controller()
+    snapshot = await controller.wait(run.run_id, wait_seconds=1, until="attention")
+    assert snapshot["status"] == "interrupted"
+
+
+@pytest.mark.parametrize("method", ["turn/start", "thread/resume"])
+@pytest.mark.asyncio
+async def test_a_refused_message_changes_nothing(lab: Lab, method: str) -> None:
+    before = await lab.controller()
+    run = await _start(before, "say x")
+    await _finished(before, run)
+    await before.close()
+    controller = await lab.controller()
+    run = controller._runs[run.run_id]
+    lab.make("refuse", method)
+    with pytest.raises(httpx.HTTPStatusError, match="refused for the test"):
+        await controller.message(run.run_id, "say y", "queue")
+    await controller._poll(run)
+    assert (run.phase, run.result) == ("completed", "x")
+    lab.make("refuse")
+    await controller.message(run.run_id, "say y", "queue")
+    await _finished(controller, run)
+    assert run.result == "x\n\ny"
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_codex_is_replaced(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt it did not answer cannot take effect later."""
+    controller = await lab.controller()
+    run = await _start(controller, "say x")
+    await _finished(controller, run)
+    lab.make("hang", "turn/start")
+    call = controller._codex.client._call
+
+    async def hurried(method: str, params: Any, limit_s: float) -> Any:  # noqa: ANN401
+        return await call(
+            method, params, min(limit_s, 0.5 if method == "turn/start" else 9)
+        )
+
+    monkeypatch.setattr(controller._codex.client, "_call", hurried)
+    await controller.message(run.run_id, "say y", "queue")
+    await _finished(controller, run)
+    assert run.phase == "failed"
+    assert "did not answer turn/start" in str(run.error)
+    lab.make("hang")
+    await controller.message(run.run_id, "say z", "queue")
+    await _finished(controller, run)
+    assert (run.phase, run.result) == ("completed", "x\n\nz")
+
+
+@pytest.mark.asyncio
+async def test_one_refused_prompt_does_not_hold_up_the_next(lab: Lab) -> None:
+    controller = await lab.controller()
+    run = await _start(controller, "wait")
+    await _until(controller, run, lambda: run.result == "working")
+    for task in ("say one", "say two"):
+        await controller.message(run.run_id, task, "queue")
+    lab.make("refuse", "turn/start")
+    await controller.message(run.run_id, "say zero", "steer")
+    await _until(controller, run, lambda: len(lab.calls("turn/start")) == 3)
+    await _finished(controller, run)
+    assert run.phase == "failed"
+    assert controller._codex.active() == {}
+
+
+@pytest.mark.asyncio
+async def test_text_cut_off_by_a_restart_is_not_repeated(lab: Lab) -> None:
+    before = await lab.controller()
+    run = await _start(before, "work")
+    await _until(before, run, lambda: run.result.endswith("streaming"))
+    await before.close()
+    controller = await lab.controller()
+    run = controller._runs[run.run_id]
+    await _finished(controller, run)
+    assert run.result == "saved\n\nstreaming"
+
+
+@pytest.mark.asyncio
+async def test_what_happens_within_a_turn(lab: Lab) -> None:
+    """A command may begin and end between two looks at the run."""
+    controller = await lab.controller()
+    run = await _start(controller, "wait")
+    await _until(controller, run, lambda: run.result == "working")
+    for command in ("run a", "run b"):
+        await controller.message(run.run_id, command, "steer")
+        await _until(controller, run, lambda: not run.inflight_controls)
+    await controller.message(run.run_id, "say done", "steer")
+    await _finished(controller, run)
+    assert sum(event["type"] == "tool" for event in run.activity) == 3
+    run = await _start(controller, "compact")
+    await _finished(controller, run)
+    assert (run.compactions, run.compaction_loop) == (3, False)
+
+
+@pytest.mark.asyncio
 async def test_a_run_outlives_the_service(lab: Lab) -> None:
     """Its past is read back from Codex, and not reported twice."""
     before = await lab.controller()
@@ -306,6 +459,57 @@ async def test_subagents_of_codex(lab: Lab) -> None:
     await _finished(controller, await _start(controller, "say x", subagents="none"))
     alone = lab.calls("thread/start")[-1]
     assert alone["config"]["agents.enabled"] is False
+
+
+@pytest.mark.parametrize("restarted", [True, False])
+@pytest.mark.asyncio
+async def test_a_thread_that_is_only_named_is_no_subagent(
+    lab: Lab, *, restarted: bool
+) -> None:
+    """Neither is it deleted with the run, nor does it lose its own settings."""
+    controller = await lab.controller()
+    other = await _start(controller, "say x", "plan")
+    await _finished(controller, other)
+    run = await _start(controller, f"meddle {other.session_id.removeprefix('codex_')}")
+    await _finished(controller, run)
+    if restarted:
+        await controller.close()
+        controller = await lab.controller()
+        run, other = (controller._runs[item.run_id] for item in (run, other))
+    result = await controller.delete_run(run.run_id)
+    assert (result["ok"], result["sessions_deleted"]) == (True, 1)
+    await _kill(controller)
+    await controller.message(other.run_id, "say y", "queue")
+    await _finished(controller, other)
+    assert other.result == "x\n\ny"
+    assert lab.calls("thread/resume")[-1]["sandbox"] == "read-only"
+
+
+@pytest.mark.asyncio
+async def test_a_thread_codex_loses_for_a_while_keeps_its_rights(lab: Lab) -> None:
+    before = await lab.controller()
+    run = await _start(before, "say x", "plan")
+    await _finished(before, run)
+    await before.close()
+    controller = await lab.controller()
+    run = controller._runs[run.run_id]
+    lab.make("refuse", "thread/read")
+    saved = lab.home / f"{run.session_id.removeprefix('codex_')}.json"
+    hidden = saved.rename(saved.with_suffix(".hidden"))
+    lab.make("refuse")
+    await controller._poll(run)
+    hidden.rename(saved)
+    await controller.message(run.run_id, "say y", "queue")
+    await _finished(controller, run)
+    assert lab.calls("thread/resume")[-1]["sandbox"] == "read-only"
+
+
+@pytest.mark.asyncio
+async def test_more_subagents_than_one_page_of_opencodes(lab: Lab) -> None:
+    controller = await lab.controller()
+    run = await _start(controller, "crowd 60")
+    await _finished(controller, run)
+    assert (run.phase, len(run.child_info)) == ("completed", 60)
 
 
 @pytest.mark.asyncio
@@ -363,6 +567,13 @@ async def test_what_codex_runs_cannot_be_given(lab: Lab) -> None:
     await controller.message(run.run_id, "say y", "queue")
     await _finished(controller, run)
     assert lab.calls("turn/start")[-1]["effort"] == "low"
+    # Codex would go on with the last effort, instead of the model's usual one.
+    controller.model_policy.allowed = (OPENCODE_MODEL, MODEL, "codex/gpt-test")
+    await controller.switch_run_model(run.run_id, MODEL)
+    await controller.switch_run_model(run.run_id, "codex/gpt-test")
+    await controller.message(run.run_id, "say z", "queue")
+    await _finished(controller, run)
+    assert lab.calls("turn/start")[-1]["effort"] == "low"
 
 
 @pytest.mark.asyncio
@@ -398,6 +609,22 @@ async def test_codexs_models_join_the_list(lab: Lab) -> None:
     assert (await controller.model_catalogue())["codex/gpt-test"] == {"low", "high"}
     await controller.set_codex(False)
     assert await controller.available_models() == []
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_codex_does_not_hide_opencodes_models(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(codex_backend, "_LISTING_WAIT_S", 0.3)
+    lab.make("hang", "model/list")
+    controller = await lab.controller()
+    _without_opencode_models(controller)
+    async with asyncio.timeout(3):
+        for _ in range(3):
+            controller._catalogue = None
+            assert await controller.available_models() == []
+    # It was waited for once, and its answer is not needed again.
+    assert len(lab.calls("model/list")) == 1
 
 
 @pytest.mark.asyncio
