@@ -1073,7 +1073,7 @@ def test_restored_cancel_intent_is_preserved_and_future_schema_is_rejected(
             **common,
             "run_id": "run_future",
             "session_id": "ses_future",
-            "schema_version": 2,
+            "schema_version": 99,
         }
     )
     c = OpenCodeController("opencode", "provider/model", state_path=db)

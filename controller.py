@@ -99,6 +99,11 @@ _DATABASES = frozenset({DATABASE_SHARED, DATABASE_SEPARATE})
 # Relative, so OpenCode resolves it inside its data folder: a test that sets
 # its own XDG_DATA_HOME stays away from this file.
 _SEPARATE_DATABASE = "subcontractor.db"
+_SHARED_DATABASE = "opencode.db"
+# Saved runs whose sessions are where a version without that setting would look
+# are version 1. Others are version 2, which such a version skips: it would
+# take "session not found" for a deletion, or forget which file they are in.
+_RUN_SCHEMA_VERSIONS = frozenset({1, 2})
 # Which model writes a run's compaction summaries: "session" (the run's own
 # model), "opencode" (whatever OpenCode's configuration says) or a model ID.
 COMPACTION_SESSION = "session"
@@ -714,6 +719,21 @@ def _unconfirmed_prompt_warning(reason: str) -> str:
     )
 
 
+def _opencode_database(setting: str) -> str:
+    """The file OpenCode opens under ``setting``, which identifies a database.
+
+    ``OPENCODE_DB`` in the service's environment decides under either setting.
+    A relative name is resolved in OpenCode's data folder, as OpenCode does.
+    """
+    name = os.environ.get("OPENCODE_DB") or (
+        _SEPARATE_DATABASE if setting == DATABASE_SEPARATE else _SHARED_DATABASE
+    )
+    if name == ":memory:":
+        return name
+    data = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+    return os.path.realpath(Path(data) / "opencode" / name)
+
+
 def _backend_environment(
     config: dict[str, Any] | None = None, database: str = DATABASE_SHARED
 ) -> tuple[dict[str, str], bool]:
@@ -1010,7 +1030,7 @@ def _validate_saved_run(payload: dict[str, Any]) -> None:
         message = "stored run is missing required string fields"
         raise ValueError(message)
     schema_version = payload.get("schema_version", 1)
-    if type(schema_version) is not int or schema_version != 1:
+    if type(schema_version) is not int or schema_version not in _RUN_SCHEMA_VERSIONS:
         message = "unsupported saved run schema_version"
         raise ValueError(message)
     cancelled_intent = payload.get("cancel_requested", False)
@@ -1443,8 +1463,9 @@ class RunState:
     # failed ("provider/") and those whose quota did ("provider/#paid", their
     # paid models). Fallbacks never return to them.
     fallback_ruled_out: set[str] = field(default_factory=set[str])
-    # Which OpenCode database holds this run's sessions.
-    database: str = DATABASE_SHARED
+    # The OpenCode database file that holds this run's sessions; None, as in
+    # records older than the setting, is the usual one.
+    database: str | None = None
     retry_history: list[str] = field(default_factory=list)
     retry_sending: bool = False
     # Completed compactions of the root session seen so far.
@@ -1557,7 +1578,9 @@ class OpenCodeController:
         self._load_service_settings()
         # Fixed for the life of the service: a backend restarted after a crash
         # must find the sessions of the runs in progress.
-        self._database_in_use = self.opencode_database
+        self._database_setting_in_use = self.opencode_database
+        self._database_in_use = _opencode_database(self.opencode_database)
+        self._usual_database = _opencode_database(DATABASE_SHARED)
         self._usage = UsageLedger(self._store)
         self.model_policy = ModelPolicy(
             self._store,
@@ -1606,7 +1629,9 @@ class OpenCodeController:
             return
         self._store.save(
             {
-                "schema_version": 1,
+                "schema_version": (
+                    1 if self._database_of(run) == self._usual_database else 2
+                ),
                 "run_id": run.run_id,
                 "session_id": run.session_id,
                 "directory": str(run.directory),
@@ -1822,8 +1847,8 @@ class OpenCodeController:
                     fallback_ruled_out=_saved_ids(payload.get("fallback_ruled_out")),
                     database=(
                         payload["database"]
-                        if payload.get("database") in _DATABASES
-                        else DATABASE_SHARED
+                        if isinstance(payload.get("database"), str)
+                        else None
                     ),
                     usage_sessions=_saved_usage_sessions(payload),
                     pending_permissions={
@@ -1870,15 +1895,17 @@ class OpenCodeController:
                 )
                 continue
             restored_phase = payload.get("phase", "interrupted")
-            if run.phase in _OCCUPYING_PHASES and self._elsewhere(run):
-                # Its database is not open: nobody can answer a request there,
-                # and the restart has stopped whatever a cancellation had not.
-                run.phase = (
-                    "cancelled" if run.phase == "cancel_unconfirmed" else "interrupted"
-                )
+            needs_persistence = run.phase != restored_phase
+            out_of_reach = (
+                run.phase in _OCCUPYING_PHASES and self._elsewhere(run) is not None
+            )
+            if out_of_reach:
+                # Its request cannot be answered, nor its cancellation
+                # confirmed, while its database is closed. Only shown as
+                # interrupted: the saved record keeps both for its return.
+                run.phase = "interrupted"
                 run.pending_permissions = {}
                 run.pending_inputs = {}
-            needs_persistence = run.phase != restored_phase
             if needs_persistence:
                 self._record(
                     run,
@@ -1940,7 +1967,7 @@ class OpenCodeController:
             self._runs[run.run_id] = run
             for session_id in run.all_sessions:
                 self._session_to_run[session_id] = run.run_id
-            if needs_persistence:
+            if needs_persistence and not out_of_reach:
                 corrected_runs.append(run)
         # Persist only after every saved row has been inspected. This does not
         # alter the input order used for root-session ownership selection.
@@ -2675,7 +2702,7 @@ class OpenCodeController:
             self._base_url = f"http://127.0.0.1:{port}"
             compaction, compaction_note = self._backend_compaction()
             environment, applied = _backend_environment(
-                self._backend_config(compaction), self._database_in_use
+                self._backend_config(compaction), self._database_setting_in_use
             )
             self._process = await asyncio.create_subprocess_exec(
                 self.binary,
@@ -2948,11 +2975,14 @@ class OpenCodeController:
             "occupied": sum(r.phase in _OCCUPYING_PHASES for r in self._runs.values()),
             "compaction_model": self.compaction_model,
             "opencode_database": self.opencode_database,
+            "opencode_database_file": self._database_in_use,
             "stall_minutes": self.stall_minutes,
         }
-        if self.opencode_database != self._database_in_use:
-            settings["opencode_database_in_use"] = self._database_in_use
-            settings["opencode_database_note"] = "takes effect at the service restart"
+        chosen = _opencode_database(self.opencode_database)
+        if chosen != self._database_in_use:
+            settings["opencode_database_note"] = (
+                f"the service restart changes the file to {chosen}"
+            )
         running = self._backend_compaction_model
         warning = self.compaction_mismatch
         if (
@@ -3051,7 +3081,8 @@ class OpenCodeController:
             name = os.environ.get("OPENCODE_DB", _SEPARATE_DATABASE)
             result["next_step"] = (
                 "sign in to the providers its runs need, in a terminal: "
-                f"OPENCODE_DB={shlex.quote(name)} opencode auth login --standalone"
+                f"OPENCODE_DB={shlex.quote(name)} {shlex.quote(self.binary)} "
+                "auth login --standalone"
             )
         return result
 
@@ -4555,21 +4586,24 @@ class OpenCodeController:
         return {model}
 
     async def _learn_prices(self, run: RunState, failure: _TurnError) -> None:
-        """Read the model list if a used-up quota makes free models matter."""
+        """Read the model list if a used-up quota makes free models matter.
+
+        The list is cached for a short while; a stale one is read again.
+        """
         provider = self._effective_model(run).partition("/")[0]
-        known = (
-            self._catalogue is not None
-            and provider not in self.catalogue_missing_providers
-        )
-        relevant = failure.quota_spent and any(
+        if not failure.quota_spent or not any(
             item.partition("/")[0] == provider for item in self._fallback_chain(run)
-        )
-        if known or not relevant:
+        ):
             return
         try:
             await self.model_catalogue()
         except (httpx.HTTPError, RuntimeError, OSError, ValueError) as exc:
-            # Without prices the provider's models all count as paid.
+            # Without current prices the provider's models all count as paid.
+            self._free_models = frozenset(
+                model
+                for model in self._free_models
+                if model.partition("/")[0] != provider
+            )
             logging.getLogger(__name__).warning(
                 "model prices unavailable: %s", _describe_error(exc)
             )
@@ -6565,16 +6599,25 @@ class OpenCodeController:
             raise ValueError(f"unknown run_id: {run_id}") from exc
 
     def _elsewhere(self, run: RunState) -> str | None:
-        """Why this run's session cannot be reached, if it is in the other database."""
-        if run.database == self._database_in_use:
+        """Why this run's session cannot be reached, if its database is not open."""
+        database = self._database_of(run)
+        if database == self._database_in_use:
             return None
+        remedy = f"a service restart with OPENCODE_DB={shlex.quote(database)}"
+        for setting in (DATABASE_SHARED, DATABASE_SEPARATE):
+            if _opencode_database(setting) == database:
+                remedy = (
+                    f"configure_service(opencode_database={setting!r}) and a "
+                    "service restart"
+                )
         return (
-            f"this run's session is in OpenCode's {run.database} database, and the "
-            f"service now uses the {self._database_in_use} one: its saved output can "
-            "be read, but it cannot be continued, changed or deleted unless "
-            f"configure_service(opencode_database={run.database!r}) and a service "
-            "restart bring that database back"
+            f"this run's session is in another OpenCode database, {database}: its "
+            "saved output can be read, but it cannot be continued, changed or "
+            f"deleted without {remedy}"
         )
+
+    def _database_of(self, run: RunState) -> str:
+        return run.database or self._usual_database
 
     def _require_session(self, run_id: str) -> RunState:
         """A known run whose session is in the database in use."""

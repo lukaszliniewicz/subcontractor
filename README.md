@@ -323,13 +323,15 @@ it:
   `OPENCODE_DB=subcontractor.db opencode auth login --standalone`.
   Providers configured in OpenCode's configuration files need nothing. Later
   sign-ins or account switches in the desktop app do not carry over.
-- Runs stay in the database they started in. After a change, earlier runs keep
-  their saved output, but they cannot be continued or deleted, and retention
-  leaves them alone, until you switch back. Snapshots of such runs say so in
-  `session_note`.
-- `OPENCODE_DB` in the service's own environment takes precedence over the name
-  `subcontractor.db`. Two services on one account that both use `separate` need
-  it, or they share that file.
+- Runs stay in the file they started in, and each run records which one. After
+  a change, earlier runs keep their saved output, but they cannot be continued
+  or deleted, and retention leaves them alone, until that file is in use again.
+  Snapshots of such runs say so in `session_note`.
+- `OPENCODE_DB` in the service's own environment decides the file under either
+  setting. Two services on one account that both use `separate` need it, or
+  they share `subcontractor.db`.
+- A version without this setting ignores runs kept in another file, so rolling
+  back hides them but does not harm them.
 
 ## Safety and access
 

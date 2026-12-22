@@ -15,10 +15,17 @@ from controller import (
     OpenCodeController,
     RunState,
     _backend_environment,
+    _opencode_database,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+
+@pytest.fixture(autouse=True)
+def _own_data_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("OPENCODE_DB", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
 
 
 def _controller(tmp_path: Path) -> OpenCodeController:
@@ -37,7 +44,6 @@ def _add(controller: OpenCodeController, name: str, **fields: Any) -> RunState: 
 def test_the_backend_gets_its_own_database_only_when_asked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("OPENCODE_DB", raising=False)
     assert "OPENCODE_DB" not in _backend_environment()[0]
     separate = _backend_environment(None, DATABASE_SEPARATE)[0]
     # Relative: OpenCode resolves it in its data folder, so tests that move
@@ -50,11 +56,8 @@ def test_the_backend_gets_its_own_database_only_when_asked(
 
 
 @pytest.mark.asyncio
-async def test_a_change_waits_for_the_service_restart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_change_waits_for_the_service_restart(tmp_path: Path) -> None:
     """A backend restarted after a crash must still find the active sessions."""
-    monkeypatch.delenv("OPENCODE_DB", raising=False)
     binary = tmp_path / "fake-opencode"
     binary.write_text('#!/bin/sh\nenv -0 > "$0.env"\nexit 3\n', encoding="utf-8")
     binary.chmod(0o700)
@@ -72,13 +75,16 @@ async def test_a_change_waits_for_the_service_restart(
     assert refused["ok"] is False
     result = await controller.set_opencode_database(" separate ")
     assert result["opencode_database"] == DATABASE_SEPARATE
-    assert result["opencode_database_in_use"] == DATABASE_SHARED
-    assert "OPENCODE_DB=subcontractor.db opencode auth login" in result["next_step"]
+    assert result["opencode_database_file"].endswith("/data/opencode/opencode.db")
+    assert "subcontractor.db" in result["opencode_database_note"]
+    assert f"OPENCODE_DB=subcontractor.db {binary} auth" in result["next_step"]
     assert await database_given() is None
 
     controller = _controller(tmp_path)
     controller.binary = str(binary)
-    assert "opencode_database_in_use" not in controller.service_settings()
+    settings = controller.service_settings()
+    assert settings["opencode_database_file"].endswith("/subcontractor.db")
+    assert "opencode_database_note" not in settings
     assert await database_given() == "subcontractor.db"
 
 
@@ -104,11 +110,11 @@ async def test_runs_left_in_the_other_database_can_only_be_read(
     assert phases == {
         "run_done": "completed",
         "run_asking": "interrupted",
-        "run_stopping": "cancelled",
+        "run_stopping": "interrupted",
     }
     snapshot = await controller.wait("run_done", wait_seconds=0)
     assert snapshot["output_text"] == "the report"
-    assert "shared database" in snapshot["session_note"]
+    assert "opencode_database='shared'" in snapshot["session_note"]
     assert controller.get_output("run_done")["ok"] is True
 
     refused: list[Callable[[], Awaitable[Any]]] = [
@@ -118,26 +124,63 @@ async def test_runs_left_in_the_other_database_can_only_be_read(
         lambda: controller.answer_input("run_asking", "f", answers={"a": "b"}),
     ]
     for operation in refused:
-        with pytest.raises(ValueError, match="shared database"):
+        with pytest.raises(ValueError, match="another OpenCode database"):
             await operation()
     deletion = await controller.delete_run("run_done")
     assert deletion["ok"] is False
-    assert "shared database" in deletion["error"]
+    assert "another OpenCode database" in deletion["error"]
     assert "run_done" in controller._runs
     assert not controller._safe_to_prune(controller._runs["run_done"])
 
-    # Switching back brings them within reach again.
+    # Switching back brings them within reach again, as they were: a pending
+    # question and an unconfirmed cancellation are not settled by the detour.
     await controller.set_opencode_database(DATABASE_SHARED)
     controller = _controller(tmp_path)
     assert controller._elsewhere(controller._runs["run_done"]) is None
     assert controller._safe_to_prune(controller._runs["run_done"])
+    assert controller._runs["run_asking"].phase == "needs_input"
+    assert controller._runs["run_stopping"].phase == "cancel_unconfirmed"
 
 
-def test_a_run_remembers_its_database(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_the_file_counts_not_the_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OPENCODE_DB can change the file under one setting, or fix it under both."""
+    monkeypatch.setenv("OPENCODE_DB", "a.db")
     controller = _controller(tmp_path)
-    _add(controller, "own", phase="completed", database=DATABASE_SEPARATE)
-    assert _controller(tmp_path)._runs["run_own"].database == DATABASE_SEPARATE
-    assert RunState("run_a", "ses_a", Path(), "build").database == DATABASE_SHARED
+    await controller.set_opencode_database(DATABASE_SEPARATE)
+    controller = _controller(tmp_path)
+    _add(controller, "a", phase="completed", database=controller._database_in_use)
+
+    monkeypatch.setenv("OPENCODE_DB", "b.db")
+    controller = _controller(tmp_path)
+    note = controller._elsewhere(controller._runs["run_a"])
+    assert note is not None
+    assert f"OPENCODE_DB={tmp_path}/data/opencode/a.db" in note
+    assert (await controller.delete_run("run_a"))["ok"] is False
+
+    monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "data" / "opencode" / "a.db"))
+    await controller.set_opencode_database(DATABASE_SHARED)
+    controller = _controller(tmp_path)
+    assert controller._elsewhere(controller._runs["run_a"]) is None
+
+
+def test_versions_without_the_setting_skip_runs_kept_elsewhere(
+    tmp_path: Path,
+) -> None:
+    """They accept only schema version 1, and leave the rows of others alone."""
+    controller = _controller(tmp_path)
+    separate = _opencode_database(DATABASE_SEPARATE)
+    _add(controller, "usual", phase="completed")
+    _add(controller, "own", phase="completed", database=separate)
+    assert controller._store is not None
+    versions = {
+        saved["run_id"]: saved["schema_version"]
+        for saved in controller._store.load_all()
+    }
+    assert versions == {"run_usual": 1, "run_own": 2}
+    assert _controller(tmp_path)._runs["run_own"].database == separate
 
 
 @pytest.mark.asyncio
