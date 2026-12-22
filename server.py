@@ -1247,6 +1247,7 @@ async def configure_service(
     max_concurrent_runs: int | None = None,
     compaction_model: str | None = None,
     stall_minutes: int | None = None,
+    opencode_database: str | None = None,
 ) -> str:
     """Read or change service settings; omit every argument to read them.
 
@@ -1267,6 +1268,12 @@ async def configure_service(
     working, is interrupted and asked to continue, at most twice; a run still
     silent after that is flagged ``stalled``.
 
+    ``opencode_database``: ``shared`` (default) keeps runs in the database the
+    OpenCode desktop app and CLI use; ``separate`` gives this service its own,
+    so other OpenCode servers cannot lock its runs out. The separate one needs
+    its own provider sign-ins (the result says how). Applies from the next
+    service restart; existing runs stay behind, readable but not continuable.
+
     Settings are saved and outlast restarts.
     """
     operations = _operations()
@@ -1277,6 +1284,8 @@ async def configure_service(
         result = await operations.set_compaction_model(compaction_model)
     if result.get("ok") and stall_minutes is not None:
         result = await operations.set_stall_minutes(stall_minutes)
+    if result.get("ok") and opencode_database is not None:
+        result = await operations.set_opencode_database(opencode_database)
     if result.get("ok"):
         result = {**result, **controller.service_settings()}
     return json.dumps(result)

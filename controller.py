@@ -12,6 +12,7 @@ import math
 import os
 import random
 import re
+import shlex
 import signal
 import socket
 import sqlite3
@@ -90,6 +91,14 @@ _MONITOR_REFRESH_TIMEOUT_S = 4.0
 # Bounds for the concurrent-run limit an operator may set.
 MAX_RUN_LIMIT = 500
 _SERVICE_SETTINGS_KEY = "service"
+# Which database this service's OpenCode keeps its sessions and sign-ins in:
+# the one the desktop app and CLI use too, or one of its own beside it.
+DATABASE_SHARED = "shared"
+DATABASE_SEPARATE = "separate"
+_DATABASES = frozenset({DATABASE_SHARED, DATABASE_SEPARATE})
+# Relative, so OpenCode resolves it inside its data folder: a test that sets
+# its own XDG_DATA_HOME stays away from this file.
+_SEPARATE_DATABASE = "subcontractor.db"
 # Which model writes a run's compaction summaries: "session" (the run's own
 # model), "opencode" (whatever OpenCode's configuration says) or a model ID.
 COMPACTION_SESSION = "session"
@@ -706,7 +715,7 @@ def _unconfirmed_prompt_warning(reason: str) -> str:
 
 
 def _backend_environment(
-    config: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None, database: str = DATABASE_SHARED
 ) -> tuple[dict[str, str], bool]:
     """Return this process's environment without the MCP's own settings.
 
@@ -716,12 +725,16 @@ def _backend_environment(
     ``OPENCODE_CONFIG_CONTENT``, which OpenCode layers over the user's own
     configuration for this server only. The flag says whether ``config`` was
     applied: an existing value that is not a JSON object is left alone.
+    A ``separate`` database is named in ``OPENCODE_DB``, unless the operator
+    already set one.
     """
     environment = {
         name: value
         for name, value in os.environ.items()
         if not name.startswith("OPENCODE_SUBAGENTS_")
     }
+    if database == DATABASE_SEPARATE:
+        environment.setdefault("OPENCODE_DB", _SEPARATE_DATABASE)
     if not config:
         return environment, True
     existing: object = {}
@@ -1430,6 +1443,8 @@ class RunState:
     # failed ("provider/") and those whose quota did ("provider/#paid", their
     # paid models). Fallbacks never return to them.
     fallback_ruled_out: set[str] = field(default_factory=set[str])
+    # Which OpenCode database holds this run's sessions.
+    database: str = DATABASE_SHARED
     retry_history: list[str] = field(default_factory=list)
     retry_sending: bool = False
     # Completed compactions of the root session seen so far.
@@ -1528,6 +1543,7 @@ class OpenCodeController:
         self.default_run_limit = max_concurrent_runs
         self.max_concurrent_runs = max_concurrent_runs
         self.compaction_model = COMPACTION_SESSION
+        self.opencode_database = DATABASE_SHARED
         self.stall_minutes = DEFAULT_STALL_MINUTES
         # The setting the running OpenCode server was started with.
         self._backend_compaction_model: str | None = None
@@ -1539,6 +1555,9 @@ class OpenCodeController:
         self._settings_lock = asyncio.Lock()
         self._store = RunStore(state_path) if state_path else None
         self._load_service_settings()
+        # Fixed for the life of the service: a backend restarted after a crash
+        # must find the sessions of the runs in progress.
+        self._database_in_use = self.opencode_database
         self._usage = UsageLedger(self._store)
         self.model_policy = ModelPolicy(
             self._store,
@@ -1633,6 +1652,7 @@ class OpenCodeController:
                 ),
                 "fallbacks_used": run.fallbacks_used,
                 "fallback_ruled_out": sorted(run.fallback_ruled_out),
+                "database": run.database,
                 "retry_history": run.retry_history,
                 "compactions": run.compactions,
                 "compaction_ids": sorted(run.compaction_ids)[-_MAX_COMPACTION_IDS:],
@@ -1800,6 +1820,11 @@ class OpenCodeController:
                     fallback_models=_saved_models(payload.get("fallback_models")),
                     fallbacks_used=_saved_count(payload.get("fallbacks_used")),
                     fallback_ruled_out=_saved_ids(payload.get("fallback_ruled_out")),
+                    database=(
+                        payload["database"]
+                        if payload.get("database") in _DATABASES
+                        else DATABASE_SHARED
+                    ),
                     usage_sessions=_saved_usage_sessions(payload),
                     pending_permissions={
                         key: cast("dict[str, Any]", value)
@@ -1845,6 +1870,14 @@ class OpenCodeController:
                 )
                 continue
             restored_phase = payload.get("phase", "interrupted")
+            if run.phase in _OCCUPYING_PHASES and self._elsewhere(run):
+                # Its database is not open: nobody can answer a request there,
+                # and the restart has stopped whatever a cancellation had not.
+                run.phase = (
+                    "cancelled" if run.phase == "cancel_unconfirmed" else "interrupted"
+                )
+                run.pending_permissions = {}
+                run.pending_inputs = {}
             needs_persistence = run.phase != restored_phase
             if needs_persistence:
                 self._record(
@@ -1989,9 +2022,14 @@ class OpenCodeController:
             )
 
     def _safe_to_prune(self, run: RunState) -> bool:
-        """Only delete old terminal records with no unresolved live work."""
+        """Only delete old terminal records with no unresolved live work.
+
+        A run in the other database is kept: its record is all that still
+        names its sessions there.
+        """
         return (
             run.phase in _PRUNABLE_PHASES
+            and self._elsewhere(run) is None
             and not run.pruning
             and not run.pending_permissions
             and not run.pending_inputs
@@ -2637,7 +2675,7 @@ class OpenCodeController:
             self._base_url = f"http://127.0.0.1:{port}"
             compaction, compaction_note = self._backend_compaction()
             environment, applied = _backend_environment(
-                self._backend_config(compaction)
+                self._backend_config(compaction), self._database_in_use
             )
             self._process = await asyncio.create_subprocess_exec(
                 self.binary,
@@ -2845,6 +2883,8 @@ class OpenCodeController:
         compaction = saved.get("compaction_model")
         if isinstance(compaction, str) and self._usable_compaction_model(compaction):
             self.compaction_model = compaction
+        if saved.get("opencode_database") in _DATABASES:
+            self.opencode_database = saved["opencode_database"]
 
     def _usable_compaction_model(self, value: str) -> bool:
         if value in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
@@ -2907,8 +2947,12 @@ class OpenCodeController:
             "max_run_limit": MAX_RUN_LIMIT,
             "occupied": sum(r.phase in _OCCUPYING_PHASES for r in self._runs.values()),
             "compaction_model": self.compaction_model,
+            "opencode_database": self.opencode_database,
             "stall_minutes": self.stall_minutes,
         }
+        if self.opencode_database != self._database_in_use:
+            settings["opencode_database_in_use"] = self._database_in_use
+            settings["opencode_database_note"] = "takes effect at the service restart"
         running = self._backend_compaction_model
         warning = self.compaction_mismatch
         if (
@@ -2981,6 +3025,35 @@ class OpenCodeController:
         if changed:
             self._publish_state_change()
         return {"ok": True, "changed": changed, **self.service_settings()}
+
+    async def set_opencode_database(self, value: object) -> dict[str, Any]:
+        """Choose whether OpenCode shares its usual database or gets its own.
+
+        Applies from the next service restart. Runs stay in the database they
+        started in: from the other one they can be read, not continued.
+        """
+        choice = value.strip() if isinstance(value, str) else value
+        if choice not in _DATABASES:
+            return {
+                "ok": False,
+                "error": f"opencode_database must be {DATABASE_SHARED} or "
+                f"{DATABASE_SEPARATE}",
+            }
+        assert isinstance(choice, str)
+        try:
+            await self._save_service_settings(opencode_database=choice)
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"could not save the setting: {exc}"}
+        changed = choice != self.opencode_database
+        self.opencode_database = choice
+        result = {"ok": True, "changed": changed, **self.service_settings()}
+        if choice == DATABASE_SEPARATE:
+            name = os.environ.get("OPENCODE_DB", _SEPARATE_DATABASE)
+            result["next_step"] = (
+                "sign in to the providers its runs need, in a terminal: "
+                f"OPENCODE_DB={shlex.quote(name)} opencode auth login --standalone"
+            )
+        return result
 
     async def set_stall_minutes(self, value: object) -> dict[str, Any]:
         """Set how long a busy run may stay silent before it is resumed (0: never)."""
@@ -3135,6 +3208,7 @@ class OpenCodeController:
                 managed_profile=profile_use is not None,
                 subagents=subagents,
                 fallback_models=fallback_models,
+                database=self._database_in_use,
             )
             self._runs[run_id] = run
             self._session_to_run[session_id] = run_id
@@ -3424,7 +3498,7 @@ class OpenCodeController:
         # Completed output is durable across backend generations. Continue
         # polling when the session exists (for late output or warning recovery),
         # but never demote a completed run merely because the old session is gone.
-        if run.phase in {"cancelled", "cancel_unconfirmed"}:
+        if run.phase in {"cancelled", "cancel_unconfirmed"} or self._elsewhere(run):
             return
         run.last_poll_at = asyncio.get_running_loop().time()
         if run.phase == "completed" and run.settle_polls > 0:
@@ -5032,6 +5106,8 @@ class OpenCodeController:
             payload["error"] = run.error
         if run.warning:
             payload["warning"] = run.warning
+        if elsewhere := self._elsewhere(run):
+            payload["session_note"] = elsewhere
         return payload
 
     async def message(
@@ -5041,7 +5117,7 @@ class OpenCodeController:
         delivery: Delivery,
         profile_use: ProfileUse | None = None,
     ) -> dict[str, Any]:
-        run = self._require_run(run_id)
+        run = self._require_session(run_id)
         if run.pruning:
             return {"ok": False, "run_id": run_id, "error": "run is being pruned"}
         if run.cancel_requested:
@@ -5246,7 +5322,7 @@ class OpenCodeController:
         response: Literal["once", "always", "reject"],
         profile_use: ProfileUse | None = None,
     ) -> dict[str, Any]:
-        run = self._require_run(run_id)
+        run = self._require_session(run_id)
         if run.cancel_requested:
             return {"ok": False, "run_id": run_id, "error": "cancellation requested"}
         return await self._reply_permission_serial(
@@ -5448,7 +5524,7 @@ class OpenCodeController:
         if (answers is None) == (dismiss_message is None):
             message = "give either answers or a dismissal message"
             raise ValueError(message)
-        run = self._require_run(run_id)
+        run = self._require_session(run_id)
         if run.cancel_requested:
             return {"ok": False, "run_id": run_id, "error": "cancellation requested"}
         await self._poll(run)
@@ -5682,7 +5758,7 @@ class OpenCodeController:
 
     async def cancel(self, run_id: str) -> dict[str, Any]:
         """Fence new commands before interrupting root and child sessions."""
-        run = self._require_run(run_id)
+        run = self._require_session(run_id)
         async with run.cancel_lock:
             async with run.control_lock:
                 if run.pruning:
@@ -6189,7 +6265,7 @@ class OpenCodeController:
     async def switch_run_model(self, run_id: str, model: str) -> dict[str, Any]:
         """Set the model for future turns; do not restart running inference."""
         selected = await self.select_model(model)
-        run = self._require_run(run_id)
+        run = self._require_session(run_id)
         async with run.control_lock:
             # Re-check a concurrent policy change without network I/O under
             # the lock, using the cached catalogue (at most TTL-old, or older
@@ -6259,7 +6335,7 @@ class OpenCodeController:
         service sets. They apply to subagents started after the change;
         children already working carry on.
         """
-        run = self._require_run(run_id)
+        run = self._require_session(run_id)
         try:
             setting = normalise_subagents(value)
         except ValueError as exc:
@@ -6313,7 +6389,7 @@ class OpenCodeController:
         Only sessions discovered as the run's children are read. Raises
         ``ValueError`` for an unknown run or a session that is not its child.
         """
-        run = self._require_run(run_id)
+        run = self._require_session(run_id)
         if session_id not in run.child_sessions:
             message = f"{session_id} is not a child session of {run_id}"
             raise ValueError(message)
@@ -6377,6 +6453,13 @@ class OpenCodeController:
                     "run_id": run_id,
                     "status": run.phase,
                     "error": f"the run is {run.phase}; cancel it before deleting it",
+                }
+            if elsewhere := self._elsewhere(run):
+                return {
+                    "ok": False,
+                    "run_id": run_id,
+                    "status": run.phase,
+                    "error": elsewhere,
                 }
             if not self._safe_to_prune(run):
                 return {
@@ -6480,6 +6563,25 @@ class OpenCodeController:
             return self._runs[run_id]
         except KeyError as exc:
             raise ValueError(f"unknown run_id: {run_id}") from exc
+
+    def _elsewhere(self, run: RunState) -> str | None:
+        """Why this run's session cannot be reached, if it is in the other database."""
+        if run.database == self._database_in_use:
+            return None
+        return (
+            f"this run's session is in OpenCode's {run.database} database, and the "
+            f"service now uses the {self._database_in_use} one: its saved output can "
+            "be read, but it cannot be continued, changed or deleted unless "
+            f"configure_service(opencode_database={run.database!r}) and a service "
+            "restart bring that database back"
+        )
+
+    def _require_session(self, run_id: str) -> RunState:
+        """A known run whose session is in the database in use."""
+        run = self._require_run(run_id)
+        if elsewhere := self._elsewhere(run):
+            raise ValueError(elsewhere)
+        return run
 
     def _record(
         self, run: RunState, kind: str, data: dict[str, Any] | None = None

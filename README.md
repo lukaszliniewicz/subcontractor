@@ -305,6 +305,32 @@ it sees: run activity records each one with the model that wrote it, and if a
 summary was written by another model than the run's, `doctor` and
 `configure_service` report it under `compaction_warning`.
 
+## OpenCode's database
+
+OpenCode keeps sessions and provider sign-ins in one SQLite file, by default
+`~/.local/share/opencode/opencode.db`. The desktop app, the CLI and this
+service's server all use it, and SQLite lets one of them write at a time. On a
+large file, another OpenCode server can hold the lock long enough to stop a run
+("database is locked" in OpenCode's log).
+
+`configure_service(opencode_database="separate")` gives this service a file of
+its own, `subcontractor.db` in the same folder. The default is `shared`. The
+setting is saved and applies from the next service restart. Before you change
+it:
+
+- The separate file starts without sign-ins. Add the ones your models need
+  once, in a terminal:
+  `OPENCODE_DB=subcontractor.db opencode auth login --standalone`.
+  Providers configured in OpenCode's configuration files need nothing. Later
+  sign-ins or account switches in the desktop app do not carry over.
+- Runs stay in the database they started in. After a change, earlier runs keep
+  their saved output, but they cannot be continued or deleted, and retention
+  leaves them alone, until you switch back. Snapshots of such runs say so in
+  `session_note`.
+- `OPENCODE_DB` in the service's own environment takes precedence over the name
+  `subcontractor.db`. Two services on one account that both use `separate` need
+  it, or they share that file.
+
 ## Safety and access
 
 - HTTP binds to `127.0.0.1` by default. To reach it from another machine or a hosted client, put an authenticating tunnel or reverse proxy in front of it rather than binding MCP directly to a public interface: the MCP port itself has no authentication.

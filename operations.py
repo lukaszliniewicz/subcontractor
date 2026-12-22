@@ -308,6 +308,13 @@ class RunOperations:
         except Exception as exc:  # noqa: BLE001 - MCP boundary
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    async def set_opencode_database(self, value: object) -> dict[str, Any]:
+        """Choose whether OpenCode shares its usual database or gets its own."""
+        try:
+            return await self.controller.set_opencode_database(value)
+        except Exception as exc:  # noqa: BLE001 - MCP boundary
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     def _read_only_profile(self, agent: str) -> bool:
         try:
             return bool(self.profile_store.get(agent)["read_only"])
