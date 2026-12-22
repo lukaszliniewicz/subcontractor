@@ -191,6 +191,12 @@ on, at most twice per run. A run still silent after that is flagged
 `stalled`. A turn that fails with `compaction.failed` is retried like a
 passing provider error.
 
+OpenCode can also give up a turn without recording that it ended, for example
+when its database stays locked while it tries to write the failure. The run
+would look busy for ever. When OpenCode no longer runs the session, nothing is
+queued and the turn has no recorded end, the service resumes the run after a
+minute, within the same limit of two.
+
 ### Results that need a second look
 
 A run can finish as `completed` without delivering what was asked. Its

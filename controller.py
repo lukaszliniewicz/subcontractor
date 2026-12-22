@@ -323,6 +323,16 @@ _STALL_PROMPT = (
     "connection to the model provider; nothing was rolled back. Continue the "
     "task from where you left off."
 )
+# A turn OpenCode no longer runs, though it never recorded an end. Writing that
+# end can fail with the turn (a locked database, say), so the session just goes
+# quiet; this long without a sign of life is enough to tell.
+_DROPPED_TURN_S = 60.0
+_DROPPED_TURN_PROMPT = (
+    "OpenCode stopped your previous turn partway through because of an internal "
+    "error; nothing was rolled back. A tool call that was in progress may not "
+    "have finished, so check its effect before relying on it. Continue the task "
+    "from where you left off."
+)
 _RETRY_CONTINUATION_PROMPT = (
     "Your previous request stopped on a temporary provider error; nothing was "
     "rolled back. Continue from where you stopped."
@@ -4202,8 +4212,19 @@ class OpenCodeController:
                     run.last_progress_at = time.time()
             if next_phase == "running":
                 # A failed read says nothing about progress; skip this poll.
+                dropped = (
+                    active_known
+                    and inbox_known
+                    and children_complete
+                    and not is_active
+                    and inbox_count == 0
+                    and run.initial_prompt_unconfirmed is None
+                    and last_type not in {None, "idle"}
+                )
                 if messages_ok and self._check_stall(
-                    run, active=is_active and not _compacting(messages)
+                    run,
+                    active=is_active and not _compacting(messages),
+                    dropped=dropped,
                 ):
                     changed = True
             elif run.stalled:
@@ -4251,15 +4272,23 @@ class OpenCodeController:
 
     # -- recovery from transient provider errors --------------------------
 
-    def _check_stall(self, run: RunState, *, active: bool) -> bool:
+    def _check_stall(
+        self, run: RunState, *, active: bool, dropped: bool = False
+    ) -> bool:
         """Resume a busy turn whose provider stream went quiet; True if changed.
 
         Called under the run's control lock. A tool still executing, working
         subagents or background jobs, and pending questions are not stalls.
+        A ``dropped`` turn, which OpenCode gave up without recording an end,
+        is resumed much sooner: nothing can be expected of it any more.
         """
         was = run.stalled
         quiet = _quiet_seconds(run)
-        if not active or self._stall_excluded(run) or quiet < self.stall_minutes * 60:
+        if (
+            not (active or dropped)
+            or self._stall_excluded(run, dropped=dropped)
+            or quiet < self._stall_limit_s(dropped=dropped)
+        ):
             run.stalled = False
             return was
         if run.stalled or (run.stall_task is not None and not run.stall_task.done()):
@@ -4268,7 +4297,9 @@ class OpenCodeController:
             # Recoveries are used up: flag the run once a look at its
             # background jobs shows nothing it owns is still working.
             run.stall_task = asyncio.create_task(
-                self._recover_stall(run, run.progress_signature, flag_only=True),
+                self._recover_stall(
+                    run, run.progress_signature, flag_only=True, dropped=dropped
+                ),
                 name=f"subagents-stall-{run.run_id}",
             )
             return False
@@ -4276,16 +4307,28 @@ class OpenCodeController:
         self._record(
             run,
             "stall.recovering",
-            {"quiet_s": round(quiet), "attempt": run.stall_recoveries},
+            {
+                "quiet_s": round(quiet),
+                "attempt": run.stall_recoveries,
+                **({"cause": "turn dropped by OpenCode"} if dropped else {}),
+            },
         )
         run.stall_task = asyncio.create_task(
-            self._recover_stall(run, run.progress_signature),
+            self._recover_stall(run, run.progress_signature, dropped=dropped),
             name=f"subagents-stall-{run.run_id}",
         )
         return True
 
-    def _stall_excluded(self, run: RunState) -> bool:
-        """Whether recovery is off or something else explains a quiet run."""
+    def _stall_limit_s(self, *, dropped: bool) -> float:
+        limit = self.stall_minutes * 60.0
+        return min(limit, _DROPPED_TURN_S) if dropped else limit
+
+    def _stall_excluded(self, run: RunState, *, dropped: bool = False) -> bool:
+        """Whether recovery is off or something else explains a quiet run.
+
+        A tool that a dropped turn left marked as running has no one waiting
+        for it any more.
+        """
         return bool(
             self.stall_minutes <= 0
             or run.cancel_requested
@@ -4294,11 +4337,16 @@ class OpenCodeController:
             or run.pending_inputs
             or run.background_jobs_pending
             or any(info["status"] == "running" for info in run.child_info.values())
-            or _latest_tool_running(run.tool_states)
+            or (not dropped and _latest_tool_running(run.tool_states))
         )
 
     async def _recover_stall(
-        self, run: RunState, signature: tuple[object, ...], *, flag_only: bool = False
+        self,
+        run: RunState,
+        signature: tuple[object, ...],
+        *,
+        flag_only: bool = False,
+        dropped: bool = False,
     ) -> None:
         """Interrupt the frozen turn and ask the agent to carry on.
 
@@ -4319,13 +4367,16 @@ class OpenCodeController:
             # quiet period is checked only for the flag: announcing a resend
             # is itself recorded as activity.
             if (
-                self._stall_excluded(run)
+                self._stall_excluded(run, dropped=dropped)
                 or run.phase != "running"
                 or run.progress_signature != signature
                 or run.inflight_controls
                 or jobs is None
                 or jobs
-                or (flag_only and _quiet_seconds(run) < self.stall_minutes * 60)
+                or (
+                    flag_only
+                    and _quiet_seconds(run) < self._stall_limit_s(dropped=dropped)
+                )
             ):
                 # The run moved on, or someone else acted, since the check.
                 # Recorded as activity, so the quiet period starts again.
@@ -4343,7 +4394,11 @@ class OpenCodeController:
                 return
         refused = False
         try:
-            result = await self._message_serial(run.run_id, _STALL_PROMPT, "interrupt")
+            result = await self._message_serial(
+                run.run_id,
+                _DROPPED_TURN_PROMPT if dropped else _STALL_PROMPT,
+                "interrupt",
+            )
             refused = result.get("ok") is not True
         except asyncio.CancelledError:
             raise
