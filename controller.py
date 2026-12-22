@@ -2825,8 +2825,9 @@ class OpenCodeController:
         def write() -> None:
             try:
                 current = store.get_setting(_SERVICE_SETTINGS_KEY) or {}
-            except ValueError:
-                # Unreadable, as at startup: start afresh so a save repairs it.
+            except (TypeError, ValueError):
+                # Not JSON, or not an object: as at startup, start afresh so a
+                # save repairs it.
                 current = {}
             store.set_setting(_SERVICE_SETTINGS_KEY, {**current, **changes})
 

@@ -374,15 +374,18 @@ def test_heading_detection_stays_fast_on_hostile_lines() -> None:
     assert controller_module._heading_text("Done, all tests pass.") is None
 
 
+@pytest.mark.parametrize("damaged", ["{broken", "[]"])
 @pytest.mark.asyncio
-async def test_a_save_repairs_an_unreadable_settings_record(tmp_path: Path) -> None:
+async def test_a_save_repairs_an_unreadable_settings_record(
+    tmp_path: Path, damaged: str
+) -> None:
     """A damaged service record is replaced, as startup already ignores it."""
     controller = _controller(tmp_path)
     assert controller._store is not None
     with sqlite3.connect(controller._store.path) as db:
         db.execute(
             "INSERT OR REPLACE INTO settings (key, payload) VALUES (?, ?)",
-            ("service", "{broken"),
+            ("service", damaged),
         )
     assert (await controller.set_stall_minutes(7))["ok"] is True
     assert controller._store.get_setting("service") == {"stall_minutes": 7}
