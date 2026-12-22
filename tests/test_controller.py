@@ -130,6 +130,8 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
+    if not Path("/proc/self/stat").exists():
+        return True  # no procfs: the signal is all there is to go on
     # A reaped-later zombie counts as gone, and so does a process that exits
     # between the signal and the read.
     try:

@@ -104,13 +104,58 @@ async def test_a_run_still_silent_after_two_recoveries_is_flagged(
     controller, send = _controller(tmp_path)
     run = _quiet_run(tmp_path)
     run.stall_recoveries = 2
-    assert controller._check_stall(run, active=True) is True
+    controller._runs[run.run_id] = run
+    controller._check_stall(run, active=True)
+    assert run.stall_task is not None
+    await run.stall_task
     assert run.stalled is True
     send.assert_not_awaited()
     assert controller_module._run_flags(run) == ["stalled"]
+    # Still quiet: the flag stays without another look.
+    assert controller._check_stall(run, active=True) is False
+    assert run.stalled is True
     run.last_progress_at = time.time()
     assert controller._check_stall(run, active=True) is True
     assert run.stalled is False
+
+
+@pytest.mark.asyncio
+async def test_a_used_up_run_with_background_work_is_not_flagged(
+    tmp_path: Path,
+) -> None:
+    """Background jobs, which active polls do not list, defer the flag."""
+    controller, send = _controller(tmp_path)
+    controller._owned_background_jobs = AsyncMock(return_value=("job",))  # type: ignore[method-assign]
+    run = _quiet_run(tmp_path)
+    run.stall_recoveries = 2
+    controller._runs[run.run_id] = run
+    controller._check_stall(run, active=True)
+    assert run.stall_task is not None
+    await run.stall_task
+    assert run.stalled is False
+    assert run.activity[-1]["type"] == "stall.flag_deferred"
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_turning_recovery_off_stops_a_resend_in_progress(
+    tmp_path: Path,
+) -> None:
+    """stall_minutes=0 set during the job lookup stops the resend."""
+    controller, send = _controller(tmp_path)
+    run = _quiet_run(tmp_path)
+    controller._runs[run.run_id] = run
+
+    async def lookup(_: RunState) -> tuple[object, ...]:
+        controller.stall_minutes = 0
+        return ()
+
+    controller._owned_background_jobs = lookup  # type: ignore[method-assign,assignment]
+    controller._check_stall(run, active=True)
+    assert run.stall_task is not None
+    await run.stall_task
+    send.assert_not_awaited()
+    assert run.stall_recoveries == 0
 
 
 def test_progress_signature_sees_reasoning_grow() -> None:

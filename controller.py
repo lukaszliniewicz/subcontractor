@@ -2797,16 +2797,17 @@ class OpenCodeController:
 
         A saved model is checked against the model policy now, not only when
         it was saved: one the policy no longer allows is not handed history.
+        The check needs no catalogue, which is not available before OpenCode
+        starts; a name OpenCode does not know is never used for compaction.
         """
         setting = self.compaction_model
         if setting in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
             return setting, None
-        if self.model_policy.permits(setting, self._catalogue):
+        if self.model_policy.could_permit(setting):
             return setting, None
         return COMPACTION_SESSION, (
             f"the saved compaction model {setting} is not allowed by the current "
-            "model policy (or could not be checked yet), so runs compact with "
-            "their own model"
+            "model policy, so runs compact with their own model"
         )
 
     @staticmethod
@@ -2850,7 +2851,7 @@ class OpenCodeController:
         if (
             running is not None
             and running not in {COMPACTION_SESSION, COMPACTION_OPENCODE}
-            and not self.model_policy.permits(running, self._catalogue)
+            and not self.model_policy.could_permit(running)
         ):
             warning = (
                 f"the running OpenCode compacts with {running}, which the model "
@@ -3901,8 +3902,11 @@ class OpenCodeController:
                     run.compaction_ids.add(message_id)
                     created = _message_created_ms(message)
                     # One counted before a restart, its ID since dropped.
+                    # Strictly older: the newest counted ID is always among the
+                    # saved ones (IDs sort by time), so equal times are told
+                    # apart by ID.
                     counted = (
-                        created is not None and created <= run.compaction_counted_until
+                        created is not None and created < run.compaction_counted_until
                     )
                     if not counted:
                         if created is not None:
@@ -4080,7 +4084,6 @@ class OpenCodeController:
         subagents or background jobs, and pending questions are not stalls.
         """
         was = run.stalled
-        run.stalled = False
         if (
             self.stall_minutes <= 0
             or not active
@@ -4092,17 +4095,24 @@ class OpenCodeController:
             or any(info["status"] == "running" for info in run.child_info.values())
             or _latest_tool_running(run.tool_states)
         ):
+            run.stalled = False
             return was
         last = run.activity[-1].get("at") if run.activity else run.created_at
         recorded = float(last) if _finite_number(last) else run.created_at
         quiet = time.time() - max(recorded, run.last_progress_at)
         if quiet < self.stall_minutes * 60:
+            run.stalled = False
             return was
+        if run.stalled or (run.stall_task is not None and not run.stall_task.done()):
+            return False
         if run.stall_recoveries >= _STALL_RECOVERY_LIMIT:
-            run.stalled = True
-            return not was
-        if run.stall_task is not None and not run.stall_task.done():
-            return was
+            # Recoveries are used up: flag the run once a look at its
+            # background jobs shows nothing it owns is still working.
+            run.stall_task = asyncio.create_task(
+                self._recover_stall(run, run.progress_signature, flag_only=True),
+                name=f"subagents-stall-{run.run_id}",
+            )
+            return False
         run.stall_recoveries += 1
         self._record(
             run,
@@ -4116,20 +4126,26 @@ class OpenCodeController:
         return True
 
     async def _recover_stall(
-        self, run: RunState, signature: tuple[object, ...]
+        self, run: RunState, signature: tuple[object, ...], *, flag_only: bool = False
     ) -> None:
         """Interrupt the frozen turn and ask the agent to carry on.
 
-        An interrupt that went out counts against the run's two recoveries
-        even when the continuation after it failed or its fate is unknown;
-        only a resend that was refused before anything was sent is refunded.
+        With ``flag_only`` (recoveries used up) the run is flagged ``stalled``
+        instead. An interrupt that went out counts against the run's two
+        recoveries even when the continuation after it failed or its fate is
+        unknown; only a resend that was refused before anything was sent is
+        refunded. The state is checked under the lock, then the lock is
+        released for the send; an operator action in that short gap (turning
+        recovery off, say) can still meet one resend, as a user's interrupt
+        sent at the same moment would.
         """
         # An active poll does not list background jobs; look now. Unknown is
         # treated as busy.
         jobs = await self._owned_background_jobs(run)
         async with run.control_lock:
             if (
-                run.cancel_requested
+                self.stall_minutes <= 0
+                or run.cancel_requested
                 or run.phase != "running"
                 or run.retry_due_at is not None
                 or run.progress_signature != signature
@@ -4138,8 +4154,17 @@ class OpenCodeController:
                 or jobs
             ):
                 # The run moved on, or someone else acted, since the check.
-                run.stall_recoveries = max(0, run.stall_recoveries - 1)
-                self._record(run, "stall.recovery_skipped", {})
+                # Recorded as activity, so the quiet period starts again.
+                if flag_only:
+                    self._record(run, "stall.flag_deferred", {})
+                else:
+                    run.stall_recoveries = max(0, run.stall_recoveries - 1)
+                    self._record(run, "stall.recovery_skipped", {})
+                self._notify(run)
+                return
+            if flag_only:
+                # Not recorded as activity, which would end the quiet period.
+                run.stalled = True
                 self._notify(run)
                 return
         refused = False

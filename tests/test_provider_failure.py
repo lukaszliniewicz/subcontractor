@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 import controller as controller_module
@@ -676,14 +678,66 @@ async def test_rate_limited_model_cools_down_for_other_runs(tmp_path: Path) -> N
     )
 
 
-def test_a_run_switches_model_at_most_twice(tmp_path: Path) -> None:
-    """Once two fallbacks are used, no candidates remain."""
-    session = Session(QUOTA_ERROR, [None])
-    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
-    failure = controller_module._TurnError(QUOTA_ERROR, "msg_1", None)
-    assert controller._fallback_candidates(run, failure) == [FALLBACK]
-    run.fallbacks_used = controller_module.MAX_FALLBACKS_PER_RUN
-    assert controller._fallback_candidates(run, failure) == []
+@pytest.mark.asyncio
+async def test_a_run_switches_model_at_most_twice(tmp_path: Path) -> None:
+    """Two quota failures switch twice; the third ends the run."""
+    third = "vendor/third-model"
+    session = Session(QUOTA_ERROR, [QUOTA_ERROR, QUOTA_ERROR, None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK, third))
+    await _drive(controller, run, lambda: run.phase in {"failed", "completed"})
+    assert controller_module.MAX_FALLBACKS_PER_RUN == 2
+    assert [body["id"] for body in session.model_posts] == [
+        "deepseek-v4.1-flash",
+        "third-model",
+    ]
+    assert run.fallbacks_used == 2
+    assert run.phase == "failed"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_gives_the_run_its_own_chain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """fallback_models on run_agent reaches the run, and none disables it."""
+    import server  # noqa: PLC0415
+
+    controller = OpenCodeController(
+        "opencode",
+        MODEL,
+        state_path=tmp_path / "state" / "runs.db",
+        allowed_models=[MODEL, FALLBACK],
+    )
+    created = iter(["ses_a", "ses_b"])
+
+    async def request(method: str, path: str, **kwargs: Any) -> httpx.Response:  # noqa: ANN401
+        del kwargs
+        return httpx.Response(
+            200,
+            json={"data": {"id": next(created)}},
+            request=httpx.Request(method, f"http://127.0.0.1:1{path}"),
+        )
+
+    monkeypatch.setattr(server, "controller", controller)
+    monkeypatch.setattr(
+        server, "_effective_model_for_agent", AsyncMock(return_value=MODEL)
+    )
+    monkeypatch.setattr(controller, "_ensure_server", AsyncMock())
+    monkeypatch.setattr(controller, "_request", request)
+    monkeypatch.setattr(controller, "_post_prompt", AsyncMock(return_value={}))
+    for chain, expected in ((FALLBACK, (FALLBACK,)), ("none", ())):
+        response = json.loads(
+            await server.run_agent(
+                "Task", str(tmp_path), agent="build", wait_s=0, fallback_models=chain
+            )
+        )
+        assert response["ok"] is True
+        assert controller._runs[response["run_id"]].fallback_models == expected
+    refused = json.loads(
+        await server.run_agent(
+            "Task", str(tmp_path), agent="build", fallback_models="vendor/unlisted"
+        )
+    )
+    assert refused["ok"] is False
 
 
 @pytest.mark.asyncio

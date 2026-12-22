@@ -389,3 +389,11 @@ async def test_a_save_repairs_an_unreadable_settings_record(
         )
     assert (await controller.set_stall_minutes(7))["ok"] is True
     assert controller._store.get_setting("service") == {"stall_minutes": 7}
+
+
+def test_a_saved_variant_needs_no_catalogue_to_be_applied(tmp_path: Path) -> None:
+    """A variant of an allowlisted model is applied before any catalogue exists."""
+    controller = _controller(tmp_path)
+    controller.compaction_model = "vendor/big-window#high"
+    assert controller._catalogue is None
+    assert controller._backend_compaction() == ("vendor/big-window#high", None)
