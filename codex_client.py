@@ -27,6 +27,7 @@ _CLIENT_INFO = {"name": "subcontractor", "title": "Subcontractor", "version": "1
 # One message is one line, and a thread's whole history can be one message.
 _MAX_LINE_BYTES = 256 * 1024 * 1024
 _START_TIMEOUT_S = 60.0
+_QUESTION_TIMEOUT_S = 15.0
 
 
 class CodexError(Exception):
@@ -81,8 +82,9 @@ class CodexClient:
     ) -> dict[str, Any]:
         """Send one request and return its result, starting Codex if needed.
 
-        A ``vital`` one that is not answered in time means that Codex hangs. It
-        is stopped then, so that the request cannot take effect later.
+        When a ``vital`` one is not answered in time, Codex may hang. If it does
+        not answer a simple question either, it is stopped, to be started anew;
+        if it does, the runs it is busy with are left alone.
         """
         async with self._start_lock:
             if self._closed:
@@ -93,9 +95,19 @@ class CodexClient:
         try:
             return await self._call(method, params, limit_s)
         except httpx.ReadTimeout:
-            if vital:
+            if vital and not await self._responds():
                 await self._kill()
             raise
+
+    async def _responds(self) -> bool:
+        with contextlib.suppress(CodexError):
+            try:
+                await self._call(
+                    "config/read", {"includeLayers": False}, _QUESTION_TIMEOUT_S
+                )
+            except httpx.HTTPError:
+                return False
+        return True
 
     async def _kill(self) -> None:
         """Stop a hanging process; the reader tells everyone who waits for it."""
@@ -137,6 +149,10 @@ class CodexClient:
             await self._stop()
             message = f"Codex did not start: {exc}"
             raise httpx.ConnectError(message) from exc
+        except asyncio.CancelledError:
+            # Half started, it would pass for a process that is ready.
+            await self._stop()
+            raise
 
     async def _call(
         self, method: str, params: dict[str, Any] | None, limit_s: float

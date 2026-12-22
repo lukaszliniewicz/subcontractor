@@ -319,6 +319,8 @@ class _Thread:
     queue: list[dict[str, Any]] = field(default_factory=list)
     approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
     usage: dict[str, Any] | None = None
+    # Being cancelled: no waiting prompt may start.
+    held: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
@@ -414,6 +416,8 @@ class CodexBackend:
         )
         self._threads: dict[str, _Thread] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        # Prompts reported as failed, whose turns must not go ahead after all.
+        self._given_up: set[str] = set()
         self._listing: asyncio.Task[list[dict[str, Any]]] | None = None
         self._models: list[dict[str, Any]] = []
         self._default_efforts: dict[str, str] = {}
@@ -437,6 +441,10 @@ class CodexBackend:
             for thread in self._threads.values()
             if thread.active_turn is not None or thread.queue
         }
+
+    def hold(self, session_id: str) -> None:
+        """Start no waiting prompt of a session that is being cancelled."""
+        self._thread(session_id.removeprefix(SESSION_PREFIX)).held = True
 
     async def models(self) -> list[dict[str, Any]]:
         """Codex's models in the form of OpenCode's model list.
@@ -637,6 +645,7 @@ class CodexBackend:
     ) -> dict[str, Any]:
         entry = {"id": f"msg_{_time_id()}", "created": _now_ms(), "text": text}
         async with thread.lock:
+            thread.held = False
             turn = thread.active_turn
             if turn is None:
                 await self._start_turn(thread, entry)
@@ -668,7 +677,10 @@ class CodexBackend:
             turn.prompts.remove(entry)
             raise
         except httpx.HTTPError:
-            # Codex has stopped, and the turn has ended with the prompt in it.
+            if turn.active:
+                # Codex goes on, with or without the prompt.
+                raise
+            # It has stopped, and the turn has ended with the prompt in it.
             return True
         return True
 
@@ -701,7 +713,10 @@ class CodexBackend:
         except httpx.ConnectError:
             raise
         except httpx.HTTPError as exc:
-            # Codex has stopped, so nothing can come of the prompt any more.
+            # Nothing can come of the prompt if Codex has stopped, and nothing
+            # may if it is only slow.
+            if self.client.running:
+                self._given_up.add(entry["id"])
             self._fail(thread, entry, str(exc))
             return
         turn = thread.turn(str(_dict(started.get("turn"))["id"]))
@@ -755,7 +770,7 @@ class CodexBackend:
     async def _start_queued(self, thread: _Thread) -> None:
         """Start the next waiting prompt once the turn before it has ended."""
         async with thread.lock:
-            while thread.queue and thread.active_turn is None:
+            while thread.queue and thread.active_turn is None and not thread.held:
                 # It stays in the queue until its turn exists: a thread with
                 # neither would look finished.
                 entry = thread.queue[0]
@@ -792,6 +807,13 @@ class CodexBackend:
                 raise
             return False
         return True
+
+    async def _abandon(self, thread: _Thread, turn: _Turn) -> None:
+        """Interrupt a turn that began after its prompt was given up."""
+        with contextlib.suppress(CodexError, httpx.HTTPError):
+            await self.client.call(
+                "turn/interrupt", {"threadId": thread.id, "turnId": turn.id}
+            )
 
     async def _decide(
         self, session_id: str, approval_id: str, body: dict[str, Any]
@@ -895,9 +917,7 @@ class CodexBackend:
             case "turn/started":
                 thread.turn(str(turn_id))
             case "item/started" | "item/completed":
-                item = _dict(params.get("item"))
-                thread.turn(str(turn_id)).observe(item, now)
-                self._observe_children(thread, item)
+                self._observe_item(thread, str(turn_id), _dict(params.get("item")))
             case "turn/completed":
                 raw = _dict(params.get("turn"))
                 thread.turn(str(turn_id)).end(
@@ -918,6 +938,17 @@ class CodexBackend:
                 thread.loaded = False
             case _:
                 pass
+
+    def _observe_item(
+        self, thread: _Thread, turn_id: str, item: dict[str, Any]
+    ) -> None:
+        turn = thread.turn(turn_id)
+        turn.observe(item, _now_ms())
+        self._observe_children(thread, item)
+        prompt_id = str(item.get("clientId"))
+        if turn.active and prompt_id in self._given_up:
+            self._given_up.discard(prompt_id)
+            self._run(self._abandon(thread, turn))
 
     @staticmethod
     def _extend(thread: _Thread, params: dict[str, Any], kind: str, key: str) -> None:
@@ -971,6 +1002,7 @@ class CodexBackend:
 
     def _stopped(self) -> None:
         """Codex has gone, and every turn it was running with it."""
+        self._given_up.clear()
         for thread in self._threads.values():
             thread.loaded = False
             thread.approvals.clear()

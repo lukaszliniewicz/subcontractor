@@ -136,7 +136,8 @@ async def test_a_used_up_quota_names_what_still_works(check: Any) -> None:  # no
     assert reply["alternatives"] == [FREE, ELSEWHERE]
     assert "switches to the first alternative" in reply["note"]
 
-    reply = await check(OpenCode(limits), fallbacks=(OTHER_PAID,))
+    # Nor can a run move to Codex.
+    reply = await check(OpenCode(limits), fallbacks=(OTHER_PAID, "codex/model"))
     assert reply["alternatives"] == []
     assert "would fail" in reply["note"]
 

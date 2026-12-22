@@ -17,6 +17,7 @@ import pytest
 import pytest_asyncio
 
 import codex_backend
+import codex_client
 import controller as controller_module
 from controller import OpenCodeController, RunState
 
@@ -78,10 +79,18 @@ class Lab:
         self.controllers.append(controller)
         return controller
 
+    def _log(self) -> list[tuple[str, Any]]:
+        path = self.home / "calls.jsonl"
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [(name, params) for name, params in map(json.loads, lines)]
+
+    def methods(self) -> set[str]:
+        """Name the methods called so far."""
+        return {name for name, _ in self._log()}
+
     def calls(self, method: str) -> list[Any]:
         """Parameters of the calls of ``method`` that Codex received."""
-        lines = (self.home / "calls.jsonl").read_text().splitlines()
-        return [params for name, params in map(json.loads, lines) if name == method]
+        return [params for name, params in self._log() if name == method]
 
     def make(self, name: str, *methods: str) -> None:
         """Let Codex ``hang`` at, or ``refuse``, these methods from now on."""
@@ -130,6 +139,15 @@ async def _kill(controller: OpenCodeController) -> None:
     reader = controller._codex.client._reader
     assert reader is not None
     await asyncio.wait({reader}, timeout=5)
+
+
+async def _soon(done: Callable[[], bool]) -> None:
+    """Wait for something that nobody announces."""
+    for _ in range(500):
+        if done():
+            return
+        await asyncio.sleep(0.02)
+    pytest.fail("it did not happen")
 
 
 async def _until(
@@ -358,6 +376,17 @@ async def test_a_refused_message_changes_nothing(lab: Lab, method: str) -> None:
     assert run.result == "x\n\ny"
 
 
+def _hurry(monkeypatch: pytest.MonkeyPatch, controller: OpenCodeController) -> None:
+    """Give up on ``turn/start`` soon."""
+    monkeypatch.setattr(codex_client, "_QUESTION_TIMEOUT_S", 0.5)
+    call = controller._codex.client._call
+
+    async def hurried(method: str, params: Any, limit_s: float) -> Any:  # noqa: ANN401
+        return await call(method, params, 0.5 if method == "turn/start" else limit_s)
+
+    monkeypatch.setattr(controller._codex.client, "_call", hurried)
+
+
 @pytest.mark.asyncio
 async def test_a_hanging_codex_is_replaced(
     lab: Lab, monkeypatch: pytest.MonkeyPatch
@@ -366,15 +395,8 @@ async def test_a_hanging_codex_is_replaced(
     controller = await lab.controller()
     run = await _start(controller, "say x")
     await _finished(controller, run)
-    lab.make("hang", "turn/start")
-    call = controller._codex.client._call
-
-    async def hurried(method: str, params: Any, limit_s: float) -> Any:  # noqa: ANN401
-        return await call(
-            method, params, min(limit_s, 0.5 if method == "turn/start" else 9)
-        )
-
-    monkeypatch.setattr(controller._codex.client, "_call", hurried)
+    lab.make("hang", "turn/start", "config/read")
+    _hurry(monkeypatch, controller)
     await controller.message(run.run_id, "say y", "queue")
     await _finished(controller, run)
     assert run.phase == "failed"
@@ -383,6 +405,80 @@ async def test_a_hanging_codex_is_replaced(
     await controller.message(run.run_id, "say z", "queue")
     await _finished(controller, run)
     assert (run.phase, run.result) == ("completed", "x\n\nz")
+
+
+@pytest.mark.asyncio
+async def test_a_slow_answer_costs_no_other_run_its_turn(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prompt has failed, so its turn is stopped if it begins after all."""
+    controller = await lab.controller()
+    other = await _start(controller, "wait")
+    run = await _start(controller, "say x")
+    await _finished(controller, run)
+    lab.make("hang", "turn/start")
+    _hurry(monkeypatch, controller)
+    await controller.message(run.run_id, "wait", "queue")
+    await _finished(controller, run)
+    assert run.phase == "failed"
+    lab.make("hang")
+    # Any request lets the stand-in go on.
+    await controller._codex.rate_limits()
+    await _soon(lambda: "turn/interrupt" in lab.methods())
+    await _soon(lambda: run.session_id not in controller._codex.active())
+    interrupted = lab.calls("turn/interrupt")
+    assert [f"codex_{call['threadId']}" for call in interrupted] == [run.session_id]
+    await controller._poll(other)
+    assert (other.phase, other.result) == ("running", "working")
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_is_given_up_leaves_no_half_ready_codex(lab: Lab) -> None:
+    lab.make("hang", "initialize")
+    controller = await lab.controller(codex=False)
+    enabling = asyncio.create_task(controller.set_codex(True))
+    await _soon(lambda: "initialize" in lab.methods())
+    enabling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await enabling
+    assert not controller._codex.client.running
+    lab.make("hang")
+    assert (await controller.set_codex(True))["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_run_starts_no_waiting_prompt(lab: Lab) -> None:
+    """Even if the turn before it ends before the interrupt is answered."""
+    controller = await lab.controller()
+    run = await _start(controller, "wait")
+    await _until(controller, run, lambda: run.result == "working")
+    await controller.message(run.run_id, "say never", "queue")
+    lab.make("early", "turn/interrupt")
+    assert (await controller.cancel(run.run_id))["status"] == "cancelled"
+    assert len(lab.calls("turn/start")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_message_does_not_undo_a_cancellation(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = await lab.controller()
+    run = await _start(controller, "wait")
+
+    async def refuse(*_: Any) -> Any:  # noqa: ANN401
+        # The cancellation did not wait for this message any longer.
+        run.cancel_requested, run.phase = True, "cancel_unconfirmed"
+        message = "refused"
+        raise httpx.HTTPStatusError(
+            message,
+            request=httpx.Request("POST", "http://codex"),
+            response=httpx.Response(400),
+        )
+
+    monkeypatch.setattr(controller, "_post_prompt", refuse)
+    with pytest.raises(httpx.HTTPStatusError):
+        await controller.message(run.run_id, "say x", "queue")
+    assert run.phase in {"cancel_unconfirmed", "cancelled"}
 
 
 @pytest.mark.asyncio
@@ -424,6 +520,16 @@ async def test_what_happens_within_a_turn(lab: Lab) -> None:
     await controller.message(run.run_id, "say done", "steer")
     await _finished(controller, run)
     assert sum(event["type"] == "tool" for event in run.activity) == 3
+    # More calls than are remembered: none is reported a second time.
+    run = await _start(controller, "busy 250")
+    await _finished(controller, run)
+    for _ in range(2):
+        await controller.message(run.run_id, "busy 250", "queue")
+        await _finished(controller, run)
+    reported = run.activity_base + len(run.activity)
+    for _ in range(3):
+        await controller._poll(run)
+    assert run.activity_base + len(run.activity) == reported
     run = await _start(controller, "compact")
     await _finished(controller, run)
     assert (run.compactions, run.compaction_loop) == (3, False)
@@ -590,11 +696,25 @@ async def test_agents_cannot_read_the_services_settings(
 @pytest.mark.asyncio
 async def test_turning_codex_on_and_off(lab: Lab) -> None:
     controller = await lab.controller()
+    finished = await _start(controller, "say x")
+    await _finished(controller, finished)
     run = await _start(controller, "wait")
     assert "still active" in (await controller.set_codex(False))["error"]
     await controller.cancel(run.run_id)
     assert controller._codex.client.running
-    assert (await controller.set_codex(False))["codex"] is False
+    save = controller._save_service_settings
+
+    async def slowly(**settings: Any) -> None:  # noqa: ANN401
+        # Whoever comes now is told, instead of being cut off a moment later.
+        with pytest.raises(ValueError, match="Codex, which is off"):
+            await controller.message(finished.run_id, "say y", "queue")
+        await save(**settings)
+
+    controller._save_service_settings = slowly  # type: ignore[method-assign]
+    result = await controller.set_codex(False)
+    assert (result["ok"], result.get("error")) == (True, None)
+    assert (finished.phase, finished.result) == ("completed", "x")
+    controller._save_service_settings = save  # type: ignore[method-assign]
     # Nor does a look at an old run start it again.
     await controller.wait(run.run_id, wait_seconds=0)
     await controller._poll(run)
@@ -658,7 +778,7 @@ async def test_codexs_quota(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
     lab.limits(100, 48)
     reply = json.loads(await server.check_quota(MODEL))
     assert reply["status"] == "used_up"
-    assert reply["alternatives"] == [OPENCODE_MODEL]
+    assert reply["alternatives"] == []
     assert "cannot switch" in reply["note"]
     # Reached, although no window is quite full.
     lab.limits(12, 99, ordinaryUsageAllowed=False)

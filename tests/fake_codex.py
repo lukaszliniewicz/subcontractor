@@ -139,6 +139,16 @@ def play(  # noqa: C901, PLR0912 - one branch per word
             agentThreadId=rest,
         )
         end(thread, turn, "completed")
+    elif word == "busy":
+        for number in range(int(rest)):
+            item(
+                thread,
+                turn,
+                type="commandExecution",
+                command=f"echo {number}",
+                status="completed",
+            )
+        end(thread, turn, "completed")
     elif word == "crowd":
         for _ in range(int(rest)):
             child = {"id": new_id(), "turns": [], "parentThreadId": thread["id"]}
@@ -233,7 +243,7 @@ def opened(params: dict[str, Any]) -> dict[str, Any]:
     return thread
 
 
-def handle(  # noqa: C901, PLR0911, PLR0912
+def handle(  # noqa: C901, PLR0911, PLR0912, PLR0915
     method: str, params: dict[str, Any]
 ) -> tuple[object, Any]:
     """Return the result, and what is to happen once it has been sent."""
@@ -284,6 +294,9 @@ def handle(  # noqa: C901, PLR0911, PLR0912
         case "turn/interrupt":
             thread = opened(params)
             turn = thread["turns"][-1]
+            if method in listed("early"):
+                end(thread, turn, "interrupted")
+                return {}, None
             return {}, lambda: end(thread, turn, "interrupted")
         case "model/list":
             efforts = [{"reasoningEffort": name} for name in ("low", "high")]
@@ -296,39 +309,55 @@ def handle(  # noqa: C901, PLR0911, PLR0912
             model["defaultReasoningEffort"] = "low"
             return {"data": [model], "nextCursor": None}, None
         case "config/read":
-            return {"config": {"mcp_servers": {"mail": {"url": params["cwd"]}}}}, None
+            return {
+                "config": {"mcp_servers": {"mail": {"url": params.get("cwd")}}}
+            }, None
         case "account/rateLimits/read":
             return json.loads((HOME / "limits.json").read_text()), None
         case _:
             return {}, None
 
 
-def main() -> None:
-    """Answer requests until the input ends."""
-    for line in sys.stdin:
-        message = json.loads(line)
-        if "method" not in message:
-            log("answer", message.get("result"))
-            thread, turn = WAITING.pop("ask")
-            answer(thread, turn, message["result"]["decision"])
-            end(thread, turn, "completed")
-            continue
-        if "id" not in message:
-            continue
-        if message["method"] == "initialize":
-            log("environment", sorted(os.environ))
+def serve(message: dict[str, Any], held: list[dict[str, Any]]) -> None:
+    """Deal with one message, or keep it for later."""
+    if "method" not in message:
+        log("answer", message.get("result"))
+        thread, turn = WAITING.pop("ask")
+        answer(thread, turn, message["result"]["decision"])
+        end(thread, turn, "completed")
+        return
+    if "id" not in message:
+        return
+    if message["method"] == "initialize":
+        log("environment", sorted(os.environ))
+    if message["method"] in listed("hang"):
         log(message["method"], message.get("params"))
-        # Methods named in these files are refused, or never answered.
-        if message["method"] in listed("hang"):
-            continue
-        try:
-            result, then = handle(message["method"], message.get("params") or {})
-        except Refused as exc:
-            send({"id": message["id"], "error": {"code": -32600, "message": str(exc)}})
-            continue
-        send({"id": message["id"], "result": result})
-        if then is not None:
-            then()
+        held.append(message)
+        return
+    if message not in held:
+        log(message["method"], message.get("params"))
+    try:
+        result, then = handle(message["method"], message.get("params") or {})
+    except Refused as exc:
+        send({"id": message["id"], "error": {"code": -32600, "message": str(exc)}})
+        return
+    send({"id": message["id"], "result": result})
+    if then is not None:
+        then()
+
+
+def main() -> None:
+    """Answer requests until the input ends.
+
+    Methods named in the file ``hang`` get no answer until they are taken out.
+    """
+    held: list[dict[str, Any]] = []
+    for line in sys.stdin:
+        if held and not listed("hang"):
+            for late in held:
+                serve(late, held)
+            held.clear()
+        serve(json.loads(line), held)
 
 
 if __name__ == "__main__":

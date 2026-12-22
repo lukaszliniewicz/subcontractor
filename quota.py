@@ -140,8 +140,8 @@ def _prospects(source: str, *, found: bool) -> str:
     """What becomes of a run on a model whose quota is used up."""
     if source == CODEX_PROVIDER:
         return (
-            "a run on this model would fail: runs in Codex cannot switch to "
-            "OpenCode's models"
+            "a run on this model would fail, as runs in Codex cannot switch to "
+            "OpenCode's models; start one with such a model instead"
         )
     if found:
         return (
@@ -207,8 +207,13 @@ def quota_report(
         report["available_at"] = datetime.fromtimestamp(
             max(item.resets_at for item in spent), UTC
         ).isoformat(timespec="seconds")
+        # A run cannot move between OpenCode and Codex.
+        in_codex = source == CODEX_PROVIDER
         report["alternatives"] = [
-            item for item in fallbacks if draws_on_quota(item) is False
+            item
+            for item in fallbacks
+            if (item.partition("/")[0] == CODEX_PROVIDER) == in_codex
+            and draws_on_quota(item) is False
         ]
         report["note"] = _prospects(source, found=bool(report["alternatives"]))
     else:

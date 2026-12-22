@@ -1467,6 +1467,8 @@ class RunState:
     seen_message_ids: set[str] = field(default_factory=set)
     assistant_texts: dict[str, str] = field(default_factory=dict)
     tool_states: dict[str, str] = field(default_factory=dict)
+    # The last assistant message at the previous poll; not saved.
+    newest_assistant: str = ""
     last_output_message_id: str | None = None
     model: str | None = None
     profile_use: ProfileUse | None = field(default=None, repr=False)
@@ -3222,17 +3224,22 @@ class OpenCodeController:
             for run in self._runs.values()
         ):
             return {"ok": False, "error": "runs in Codex are still active"}
+        previous = self.codex_enabled
+        if not value:
+            # From here on Codex takes no request, so none can slip in between
+            # the look at the runs and the end of the process.
+            self.codex_enabled = False
         try:
             await self._save_service_settings(codex=value)
         except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            self.codex_enabled = previous
             return {"ok": False, "error": f"could not save the setting: {exc}"}
-        changed = value != self.codex_enabled
         self.codex_enabled = value
         if not value:
             await self._codex.client.rest()
         # The model list changes with it.
         self._catalogue = None
-        return {"ok": True, "changed": changed, **self.service_settings()}
+        return {"ok": True, "changed": value != previous, **self.service_settings()}
 
     async def set_stall_minutes(self, value: object) -> dict[str, Any]:
         """Set how long a busy run may stay silent before it is resumed (0: never)."""
@@ -4107,6 +4114,16 @@ class OpenCodeController:
 
             fresh_idle_for_dispatch = False
             post_user_seen = run.fresh_post_user_seen
+            newest_assistant = max(
+                (
+                    str(message.get("id"))
+                    for message in messages
+                    if message.get("type") == "assistant"
+                ),
+                default="",
+            )
+            growing_since = run.newest_assistant or newest_assistant
+            run.newest_assistant = newest_assistant
             for message in messages:
                 message_id = message.get("id")
                 if not isinstance(message_id, str):
@@ -4201,9 +4218,15 @@ class OpenCodeController:
                         tool_key = f"{message_id}:{call_id}"
                         tool_status = str(tool_event.get("status"))
                         old_status = run.tool_states.get(tool_key)
-                        if is_new or (
-                            old_status != tool_status
-                            and (old_status is not None or in_codex)
+                        if in_codex and old_status is None and not is_new:
+                            if message_id < growing_since:
+                                # Reported long ago, and its state since dropped.
+                                continue
+                            # It came with the growth of this turn.
+                            self._record(run, "tool", tool_event)
+                            changed = True
+                        elif is_new or (
+                            old_status is not None and old_status != tool_status
                         ):
                             self._record(run, "tool", tool_event)
                             changed = True
@@ -5563,9 +5586,13 @@ class OpenCodeController:
                 if _prompt_never_admitted(exc):
                     # Not sent, or refused: restore the prior turn's completion
                     # fence and allow a previously completed profile to release
-                    # when the dispatch ticket drains.
+                    # when the dispatch ticket drains. A cancellation may have
+                    # moved on meanwhile; its phase stays.
+                    prior_phase = prior_completion[0]
+                    if run.phase == "running" and not run.cancel_requested:
+                        run.phase = prior_phase
                     (
-                        run.phase,
+                        _,
                         run.awaiting_fresh_idle,
                         run.fresh_post_user_seen,
                         run.fresh_idle_seen,
@@ -6205,6 +6232,9 @@ class OpenCodeController:
                 await self._stop_owned_background_jobs(run)
 
             for session_id in [*sorted(run.child_sessions), run.session_id]:
+                if is_codex_session(session_id):
+                    # A waiting prompt would begin as the turn before it ends.
+                    self._codex.hold(session_id)
                 if session_id not in interrupted:
                     try:
                         confirmed_interrupt = await self._interrupt_session(session_id)
