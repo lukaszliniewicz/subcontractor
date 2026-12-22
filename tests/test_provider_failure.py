@@ -520,8 +520,6 @@ GO_PRICES = {FALLBACK: 0.15, PAID: 0.07, FREE.partition("#")[0]: 0.0}
         (QUOTA_ERROR, dict.fromkeys(GO_PRICES, 0.0), MODEL),
         # Prices unknown: all of the provider's models count as paid.
         (QUOTA_ERROR, None, MODEL),
-        # A route is shared by free models too.
-        (NO_ROUTE, GO_PRICES, MODEL),
     ],
 )
 @pytest.mark.asyncio
@@ -539,6 +537,65 @@ async def test_a_used_up_quota_leaves_the_providers_free_models(
     await _drive(controller, run, lambda: run.phase == "completed")
     assert run.model == expected
     assert run.fallbacks_used == 1
+
+
+@pytest.mark.asyncio
+async def test_a_routing_failure_rules_out_free_models_too(tmp_path: Path) -> None:
+    """Known to be free or not, they are behind the same broken route."""
+    session = Session(NO_ROUTE, [None])
+    controller, run = _recovering(
+        tmp_path, session, fallbacks=(FREE, MODEL), prices=GO_PRICES
+    )
+    run.model = FALLBACK
+    await controller.model_catalogue()
+    assert FREE.partition("#")[0] in controller._free_models
+    await _drive(controller, run, lambda: run.phase == "completed")
+    assert run.model == MODEL
+
+
+@pytest.mark.asyncio
+async def test_stale_prices_are_read_again_or_dropped(tmp_path: Path) -> None:
+    """A model that was free a while ago may cost something now."""
+    session = Session(QUOTA_ERROR, [None])
+    prices: dict[str, float] = dict(GO_PRICES)
+    controller, run = _recovering(
+        tmp_path, session, fallbacks=(FREE, MODEL), prices=prices
+    )
+    run.model = FALLBACK
+    failure = controller_module._TurnError(QUOTA_ERROR, "msg_1", None)
+    await controller.model_catalogue()
+    assert controller._fallback_candidates(run, failure) == [FREE, MODEL]
+    prices[FREE.partition("#")[0]] = 0.5
+    controller._catalogue_expires_at = 0.0
+    await controller._learn_prices(run, failure)
+    assert controller._fallback_candidates(run, failure) == [MODEL]
+
+    prices[FREE.partition("#")[0]] = 0.0
+    controller._catalogue_expires_at = 0.0
+    await controller._learn_prices(run, failure)
+    assert controller._fallback_candidates(run, failure) == [FREE, MODEL]
+    _attach(controller, {run.session_id: session}, None)
+    controller._catalogue_expires_at = 0.0
+    await controller._learn_prices(run, failure)
+    assert controller._fallback_candidates(run, failure) == [MODEL]
+
+
+@pytest.mark.asyncio
+async def test_a_quota_used_up_before_a_restart_still_leaves_free_models(
+    tmp_path: Path,
+) -> None:
+    """The prices are not saved, so a later failure of any kind reads them."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(
+        tmp_path, session, fallbacks=(FALLBACK, FREE), prices=GO_PRICES
+    )
+    run.model = "vendor/other-model"
+    provider = FREE.partition("/")[0]
+    run.fallback_ruled_out = {f"{provider}/{controller_module._PAID_MODELS}"}
+    failure = controller_module._TurnError(_rate_limit(None), "msg_1", None)
+    assert not failure.quota_spent
+    await controller._learn_prices(run, failure)
+    assert controller._fallback_candidates(run, failure) == [FREE]
 
 
 @pytest.mark.asyncio
@@ -750,18 +807,20 @@ async def test_restart_after_the_continuation_went_out_does_not_resend(
 @pytest.mark.asyncio
 async def test_rate_limited_model_cools_down_for_other_runs(tmp_path: Path) -> None:
     """A run hitting a 429 later makes another run on the model wait as well."""
-    slow = Session(_rate_limit(400), [None])
+    slow = Session(_rate_limit(1000), [None])
     quick = Session(_rate_limit(None), [None])
     controller, run_a = _recovering(tmp_path, slow, name="run_a")
     run_b = RunState("run_b", "ses_run_b", Path(), "build", model=MODEL)
     controller._runs[run_b.run_id] = run_b
     _attach(controller, {run_a.session_id: slow, run_b.session_id: quick})
     await controller._poll(run_a)
+    # Read now: a slow second poll can outlast the wait, which clears it.
+    due_a = run_a.retry_due_at
+    assert due_a is not None
     await controller._poll(run_b)
-    assert run_a.retry_due_at is not None
     assert run_b.retry_due_at is not None
-    # Its own backoff alone is 0.05 s; the shared cool-down is 0.4 s.
-    assert run_b.retry_due_at >= run_a.retry_due_at
+    # Its own backoff alone is 0.05 s; the shared cool-down is 1 s.
+    assert run_b.retry_due_at >= due_a
     await asyncio.gather(
         _drive(controller, run_a, lambda: run_a.phase == "completed"),
         _drive(controller, run_b, lambda: run_b.phase == "completed"),
