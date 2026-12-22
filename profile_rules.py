@@ -74,8 +74,7 @@ def _split(entry: str) -> tuple[str, str | None]:
             "'server/tool', where the tool may contain *"
         )
         raise ValueError(message)
-    # "*_*" names nothing either.
-    return server, tool if tool.strip("*_.-") else None
+    return server, tool if tool.strip("*") else None
 
 
 def normalise_mcp(value: object, *, read_only: bool) -> list[str] | None:
@@ -102,7 +101,9 @@ def normalise_mcp(value: object, *, read_only: bool) -> list[str] | None:
         whole = ALL_SERVERS
     else:
         servers = {server for server, tool in entries if tool is None}
-        whole = min(servers, default=None)
+        # Every tool with a _ in its name fits "*_*", which names none either.
+        unnamed = {server for server, tool in entries if not (tool or "").strip("*_.-")}
+        whole = min(unnamed, default=None)
         if whole is None or not read_only:
             return sorted(
                 server if tool is None else f"{server}/{tool}"
@@ -125,10 +126,10 @@ def mcp_servers(mcp: Sequence[str] | None) -> list[str]:
 def shares_prefix(server: str, other: str) -> bool:
     """Whether a rule for one server's tools can match those of another.
 
-    The tools of ``docs`` and ``docs_old`` all have names that begin with
-    ``docs_``, and a rule sees nothing but the name.
+    The tools of ``my.docs``, ``my_docs`` and ``my_docs_old`` all have names
+    that begin with ``my_docs_``, and a rule sees nothing but the name.
     """
-    return _UNSAFE.sub("_", other).startswith(_UNSAFE.sub("_", f"{server}_"))
+    return _UNSAFE.sub("_", f"{other}_").startswith(_UNSAFE.sub("_", f"{server}_"))
 
 
 def _mcp_rules(mcp: Sequence[str]) -> list[Rule]:
@@ -155,6 +156,8 @@ def permission_rules(*, read_only: bool, mcp: Sequence[str] | None) -> list[Rule
             return []
         # The name of every MCP tool has a _. Denying those leaves the rules for
         # files, shell, web and execute as OpenCode's configuration has them.
+        # Only external_directory has one too. A pattern cannot leave it out, so
+        # it gets OpenCode's default again, whatever the configuration says.
         return [
             Rule("*_*", "*", "deny"),
             Rule("external_directory", "*", "allow"),

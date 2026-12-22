@@ -31,6 +31,7 @@ _MAX_STEPS = 500
 _MAX_MANAGED_PROFILES = 100
 _PROFILE_LOCK_TIMEOUT_S = 6.0
 _PROFILE_LOCK_RETRY_S = 0.03
+_RECENT_USE_S = 600.0
 _SHA256_HEX_LENGTH = 64
 _MAX_PROFILE_BYTES = 4 * (_MAX_INSTRUCTIONS + _MAX_DESCRIPTION) + 8192
 _MAX_JOURNAL_ENCODED_BYTES = 4 * ((_MAX_PROFILE_BYTES + 2) // 3)
@@ -574,12 +575,15 @@ class ProfileStore:
         with self._locked(recover=False):
             return self._uses().list(identifier)
 
-    def reconcile_uses(self, name: str | None = None) -> dict[str, Any]:
+    def reconcile_uses(
+        self, name: str | None = None, *, min_age_s: float = 0
+    ) -> dict[str, Any]:
         """Release only leases proven terminal by durable matching run state.
 
         Unknown reservations, ambiguous prompt dispatches and interrupted
         runs are deliberately retained; absence of a live PID is no proof.
         """
+        newest = time.time() - min_age_s
         identifier = _safe_name(name) if name else None
         with self._locked(recover=False):
             registry = self._uses()
@@ -587,7 +591,7 @@ class ProfileStore:
             cleared: list[str] = []
             blocked: list[dict[str, Any]] = []
             for entry in rows:
-                if registry.confirmed_terminal(entry):
+                if entry["created_at"] <= newest and registry.confirmed_terminal(entry):
                     registry.release(cast("str", entry["token"]))
                     cleared.append(cast("str", entry["token"]))
                 else:
@@ -788,9 +792,11 @@ class ProfileStore:
         """Rewrite profiles that still have an earlier version's rules.
 
         A profile with a run that is not known to have ended keeps its file,
-        since OpenCode would apply the new rules in the middle of that run.
+        since OpenCode would apply the new rules in the middle of that run. A
+        recent reservation counts as one: another service may have made it to
+        continue a finished run, and not have saved yet that it runs again.
         """
-        self.reconcile_uses()
+        self.reconcile_uses(min_age_s=_RECENT_USE_S)
         result: dict[str, list[str]] = {"refreshed": [], "in_use": [], "failed": []}
         with self._locked():
             for name, old in sorted(self._read().items()):

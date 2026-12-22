@@ -826,7 +826,9 @@ configuration, or `server/tool`, where the tool may contain `*`:
 A profile's rules come after those in `opencode.json` and override them. A
 read-only profile therefore reads every file except `.env` ones without asking,
 even where your configuration denies it. A profile with `read_only=false` and
-`mcp` overrides your rules for MCP tools and `external_directory`, and no others.
+`mcp` overrides your rules for MCP tools and allows `external_directory`; all
+others still apply. If you restrict `external_directory`, leave `mcp` out of such
+profiles.
 
 Before version 0.12.0, a read-only profile denied `edit`, `shell` and `execute`
 and nothing else. Without `execute`, OpenCode puts the definition of every MCP
@@ -835,8 +837,9 @@ such runs start with most of their context window used and compact again and
 again. The service rewrites these profiles when it starts. One that is reserved
 by a run stays as it is and is logged; `list_profiles` shows it as `outdated`,
 and any `update_profile` call renews it once the reservation is gone. If several
-services share the profile directory, upgrade them together: an older one drops
-the `mcp` choice of a profile it updates.
+services share the profile directory, upgrade them together. An older version
+drops the `mcp` choice of any profile it updates, so after going back to one, set
+`OPENCODE_SUBAGENTS_PROFILE_MUTATIONS_ENABLED=0` or leave these profiles alone.
 
 For code work, prefer `plan` to investigate and `build` to implement.
 Use separate Git worktrees for concurrent writers to the same repository,
