@@ -434,10 +434,11 @@ def test_read_only_profiles_may_start_only_explore(tmp_path: Path) -> None:
     store.create("reviewer", "Review", "No edits")
     store.create("builder", "Build", "Implement", read_only=False)
     document = (tmp_path / "agent" / "mcp-reviewer.md").read_text()
-    deny = "  - action: subagent\n    resource: '*'\n    effect: deny\n"
-    allow = "  - action: subagent\n    resource: explore\n    effect: allow\n"
+    deny = '  - action: "*"\n    resource: "*"\n    effect: deny\n'
+    allow = '  - action: "subagent"\n    resource: "explore"\n    effect: allow\n'
     # Last match wins, so the allowance must follow the blanket denial.
     assert 0 < document.index(deny) < document.index(allow)
+    assert document.count('"subagent"') == 1
     assert "subagent" not in (tmp_path / "agent" / "mcp-builder.md").read_text()
     reviewer = store.reserve_use("mcp-reviewer")
     builder = store.reserve_use("mcp-builder")

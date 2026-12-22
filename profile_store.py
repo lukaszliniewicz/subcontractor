@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from child_agents import READ_ONLY_SUBAGENTS
+from profile_rules import normalise_mcp, permission_rules
 from profile_uses import ProfileUse, UseRegistry
 
 if TYPE_CHECKING:
@@ -49,13 +49,14 @@ def _checksum(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _profile_document(
+def _profile_document(  # noqa: PLR0913 - explicit profile fields
     description: str,
     instructions: str,
     *,
     model: str | None,
     read_only: bool,
     steps: int,
+    mcp: list[str] | None,
 ) -> bytes:
     """Render plain Markdown with JSON-escaped YAML scalar metadata."""
     if not description.strip() or len(description) > _MAX_DESCRIPTION:
@@ -83,41 +84,42 @@ def _profile_document(
         from model_policy import validate_model  # noqa: PLC0415
 
         frontmatter.append(f"model: {json.dumps(validate_model(model))}")
-    if read_only:
-        frontmatter.extend(
-            [
-                "permissions:",
-                "  - action: edit",
-                "    resource: '*'",
-                "    effect: deny",
-                "  - action: execute",
-                "    resource: '*'",
-                "    effect: deny",
-                "  - action: shell",
-                "    resource: '*'",
-                "    effect: deny",
-                # A child session follows its own agent's rules, so a
-                # general-purpose subagent could edit on this profile's behalf.
-                "  - action: subagent",
-                "    resource: '*'",
-                "    effect: deny",
-                *(
-                    line
-                    for name in READ_ONLY_SUBAGENTS
-                    for line in (
-                        "  - action: subagent",
-                        f"    resource: {name}",
-                        "    effect: allow",
-                    )
-                ),
-            ]
-        )
+    rules = permission_rules(read_only=read_only, mcp=mcp)
+    if rules:
+        frontmatter.append("permissions:")
+    for rule in rules:
+        frontmatter += [
+            f"  - action: {json.dumps(rule.action)}",
+            f"    resource: {json.dumps(rule.resource)}",
+            f"    effect: {rule.effect}",
+        ]
     frontmatter.extend(["---", instructions.strip(), ""])
     result = "\n".join(frontmatter).encode("utf-8")
     if len(result) > _MAX_PROFILE_BYTES:
         message = "rendered profile exceeds the maximum UTF-8 byte length"
         raise ValueError(message)
     return result
+
+
+def _render(record: dict[str, Any]) -> bytes:
+    """Render the file that belongs to a manifest record."""
+    return _profile_document(
+        record["description"],
+        record["instructions"],
+        model=record["model"],
+        read_only=record["read_only"],
+        steps=record["steps"],
+        mcp=record.get("mcp"),
+    )
+
+
+def _valid_mcp(record: dict[str, Any]) -> bool:
+    """Whether a record's MCP access is one this version could have written."""
+    mcp: object = record.get("mcp")
+    try:
+        return mcp == normalise_mcp(mcp, read_only=record["read_only"])
+    except ValueError:
+        return False
 
 
 def _atomic_bytes(destination: Path, content: bytes) -> None:
@@ -276,6 +278,7 @@ class ProfileStore:
                     entry.get("model") is not None
                     and not isinstance(entry.get("model"), str)
                 )
+                or not _valid_mcp(entry)
             ):
                 message = f"corrupt profile manifest entry for {name}"
                 raise ValueError(message)
@@ -628,8 +631,9 @@ class ProfileStore:
             for name, entry in sorted(records.items()):
                 try:
                     self._owned_file(name, entry)
-                except (OSError, ValueError, PermissionError):
-                    healthy = False
+                    outdated = _checksum(_render(entry)) != entry["sha256"]
+                except (OSError, ValueError, TypeError):
+                    healthy, outdated = False, False
                 else:
                     healthy = True
                 result.append(
@@ -640,7 +644,11 @@ class ProfileStore:
                         "model": entry["model"],
                         "read_only": entry["read_only"],
                         "steps": entry["steps"],
+                        "mcp": entry.get("mcp"),
                         "healthy": healthy,
+                        # Still has the rules of an earlier version; any
+                        # update_profile call renews them.
+                        "outdated": outdated,
                         "active_or_uncertain_uses": self._uses().count(name),
                         "managed": True,
                     }
@@ -656,7 +664,12 @@ class ProfileStore:
                 message = f"not an MCP-managed profile: {identifier}"
                 raise ValueError(message)
             self._owned_file(identifier, records[identifier])
-            return {"name": identifier, **records[identifier], "managed": True}
+            return {
+                "name": identifier,
+                "mcp": None,
+                **records[identifier],
+                "managed": True,
+            }
 
     def create(  # noqa: PLR0913 - explicit reusable profile fields
         self,
@@ -667,11 +680,18 @@ class ProfileStore:
         model: str | None = None,
         read_only: bool = True,
         steps: int = 80,
+        mcp: list[str] | None = None,
     ) -> dict[str, Any]:
         """Create only a new, unoccupied mcp-* profile file."""
         identifier = _safe_name(name)
+        access = normalise_mcp(mcp, read_only=read_only)
         content = _profile_document(
-            description, instructions, model=model, read_only=read_only, steps=steps
+            description,
+            instructions,
+            model=model,
+            read_only=read_only,
+            steps=steps,
+            mcp=access,
         )
         target = self.agent_dir / f"{identifier}.md"
         with self._locked():
@@ -690,6 +710,7 @@ class ProfileStore:
                 "model": model,
                 "read_only": read_only,
                 "steps": steps,
+                "mcp": access,
             }
             self._transition(identifier, None, record, None, content)
             return {"name": identifier, "revision": 1, "managed": True}
@@ -705,6 +726,7 @@ class ProfileStore:
         clear_model: bool = False,
         read_only: bool | None = None,
         steps: int | None = None,
+        mcp: list[str] | None = None,
     ) -> dict[str, Any]:
         """Update only a matching owned revision; refuse out-of-band edits."""
         identifier = _safe_name(name)
@@ -733,8 +755,11 @@ class ProfileStore:
             text = instructions if instructions is not None else old["instructions"]
             ro = read_only if read_only is not None else old["read_only"]
             amount = steps if steps is not None else old["steps"]
+            access = normalise_mcp(
+                mcp if mcp is not None else old.get("mcp"), read_only=ro
+            )
             content = _profile_document(
-                desc, text, model=selected, read_only=ro, steps=amount
+                desc, text, model=selected, read_only=ro, steps=amount, mcp=access
             )
             changed = {
                 "revision": expected_revision + 1,
@@ -744,6 +769,7 @@ class ProfileStore:
                 "model": selected,
                 "read_only": ro,
                 "steps": amount,
+                "mcp": access,
             }
             self._transition(identifier, old, changed, old_bytes, content)
             return {
@@ -751,6 +777,36 @@ class ProfileStore:
                 "revision": changed["revision"],
                 "managed": True,
             }
+
+    def refresh(self) -> dict[str, list[str]]:
+        """Rewrite profiles that still have an earlier version's rules.
+
+        A profile with a run that is not known to have ended keeps its file,
+        since OpenCode would apply the new rules in the middle of that run.
+        """
+        self.reconcile_uses()
+        result: dict[str, list[str]] = {"refreshed": [], "in_use": [], "failed": []}
+        with self._locked():
+            for name, old in sorted(self._read().items()):
+                try:
+                    before = self._owned_file(name, old).read_bytes()
+                    after = _render(old)
+                except (OSError, ValueError, TypeError):
+                    result["failed"].append(name)
+                    continue
+                if after == before:
+                    continue
+                if self._uses().count(name):
+                    result["in_use"].append(name)
+                    continue
+                changed = {
+                    **old,
+                    "revision": old["revision"] + 1,
+                    "sha256": _checksum(after),
+                }
+                self._transition(name, old, changed, before, after)
+                result["refreshed"].append(name)
+        return result
 
     def delete(
         self, name: str, *, expected_revision: int, confirm: bool = False

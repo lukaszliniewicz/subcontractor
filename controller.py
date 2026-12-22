@@ -175,8 +175,10 @@ REPLY_FLAGS = {
     ),
     "compaction_loop": (
         "The run compacted its history repeatedly within a few steps, so "
-        "little context was freed each time; check compaction_model in "
-        "configure_service."
+        "little context was freed each time. Either its first request was "
+        "already large, for example because its profile loads many MCP tools "
+        "(see mcp in create_profile), or a model with a small context window "
+        "wrote the summaries (see compaction_model in configure_service)."
     ),
 }
 _MAX_ID_CHARS = 128
@@ -6712,6 +6714,18 @@ class OpenCodeController:
         response = await self._request("GET", "/api/agent", params=params)
         items = _as_list(_as_dict(response.json()).get("data"))
         return [_as_dict(item) for item in items if isinstance(item, dict)]
+
+    async def mcp_servers(self) -> dict[str, str]:
+        """Names of the MCP servers OpenCode is configured with, and their state."""
+        response = await self._request("GET", "/api/mcp")
+        servers: dict[str, str] = {}
+        for item in _as_list(_as_dict(response.json()).get("data")):
+            server = _as_dict(item)
+            name = server.get("name")
+            state = _as_dict(server.get("status")).get("status")
+            if isinstance(name, str):
+                servers[name] = state if isinstance(state, str) else "unknown"
+        return servers
 
     async def set_subagents(self, run_id: str, value: object) -> dict[str, Any]:
         """Change whether a run's root session may start subagents.

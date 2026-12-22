@@ -216,7 +216,9 @@ to do:
   finish and deliver. Without a compaction, the same headings are read as an
   ordinary report.
 - `compaction_loop`: three compactions within 60 assistant steps, so each
-  freed too little of the context window (see [Compaction](#compaction)).
+  freed too little of the context window. Either the first request was already
+  large (see [MCP tools of a profile](#mcp-tools-of-a-profile)) or a model with
+  a small window wrote the summaries (see [Compaction](#compaction)).
 - `stalled`: a busy run stayed silent after two automatic recoveries (see
   [Frozen streams and failed compactions](#frozen-streams-and-failed-compactions)).
 
@@ -763,9 +765,10 @@ revision and SHA-256 ownership tracking in a private manifest
 `~/.config/opencode/agent/.subagents-managed-profiles.json`. Deployments
 that share the profile directory serialise changes through an advisory lock
 file. The
-default `create_profile` is a **primary read-only profile**: edit, execute
-and shell are denied, and it may start only OpenCode's read-only `explore`
-subagent, because a general-purpose subagent could edit files on its behalf.
+default `create_profile` is a **primary read-only profile**: it can read and
+search files and the web, ask questions and start OpenCode's read-only
+`explore` subagent, and everything else is denied. A general-purpose subagent
+could edit files on its behalf.
 Runs of read-only profiles written before this rule existed get the same
 limit at launch unless `subagents` is set explicitly. Setting `read_only=false` explicitly lets the
 profile use the normal OpenCode permissions for implementation tasks; it
@@ -783,6 +786,47 @@ profile. OpenCode watches profile files and normally reloads additions,
 updates and deletions without a restart. Changes to the globally shared
 profile directory can affect **every deployment that shares it** and are not
 currently scoped by an individual orchestrator or tenant.
+
+#### MCP tools of a profile
+
+`create_profile(mcp=[...])` and `update_profile(mcp=[...])` choose the MCP
+tools a profile may use. An entry is a server as named in OpenCode's
+configuration, or `server/tool`, where the tool may contain `*`:
+
+```json
+{"mcp": ["pandatask/task_get", "pandatask/*_list", "docs-search/query"]}
+```
+
+| `mcp` | `read_only=true` (default) | `read_only=false` |
+| --- | --- | --- |
+| omitted | no MCP tools | every server, OpenCode's normal permissions |
+| `[]` | no MCP tools | no MCP tools |
+| `["server/tool"]` | these tools | these tools |
+| `["server"]` | refused | all tools of this server |
+| `["*"]` | refused | every server |
+
+- The agent finds the tools it needs through OpenCode's `execute` tool, however
+  many servers you name. Their definitions do not fill its context, except
+  those of servers set to `codemode: false`, which OpenCode always sends in
+  full. It gets the instructions and resources of the named servers only.
+- A read-only profile needs its tools named because a whole server usually has
+  tools that change things, and OpenCode does not tell this service which. The
+  names are taken as given: choose tools that only read.
+- Scripts run by `execute` can also send web requests, including `POST`, to any
+  address `webfetch` may open. A profile without MCP tools has no `execute`.
+- With `mcp` set, a profile with `read_only=false` keeps the file, shell, web,
+  skill and subagent tools. OpenCode's other tools, such as those for sessions,
+  schedules and images, are left out. A subagent follows its own agent's rules.
+- The result carries a `warning` when OpenCode has no such server, or it is not
+  connected.
+
+Before version 0.12.0, a read-only profile denied `edit`, `shell` and `execute`
+and nothing else. Without `execute`, OpenCode puts the definition of every MCP
+tool into every request, and those tools could be called. With many servers,
+such runs start with most of their context window used and compact again and
+again. The service rewrites these profiles when it starts. One that is reserved
+by a run stays as it is and is logged; `list_profiles` shows it as `outdated`,
+and any `update_profile` call renews it once the reservation is gone.
 
 For code work, prefer `plan` to investigate and `build` to implement.
 Use separate Git worktrees for concurrent writers to the same repository,

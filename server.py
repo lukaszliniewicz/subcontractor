@@ -23,6 +23,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import httpx
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 
@@ -32,6 +33,7 @@ from controller import OpenCodeController, RunPhase, WaitUntil
 from dashboard import RunningDashboard, start_dashboard
 from model_policy import validate_model
 from operations import RunOperations
+from profile_rules import ALL_SERVERS, mcp_servers
 from profile_store import ProfileStore
 from quota import QuotaUnavailableError, QuotaWindow, quota_report
 
@@ -41,7 +43,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 SERVER_NAME = "subcontractor"
-SERVER_VERSION = "0.11.1"
+SERVER_VERSION = "0.12.0"
 
 # How long open connections may delay a stop.
 _DRAIN_TIMEOUT_S = 3
@@ -270,7 +272,9 @@ mcp = MCPServer(
         "message_agent is refused while a question or permission is pending. "
         "Never assume cancellation succeeded when status is cancel_unconfirmed. "
         "Only profiles created with create_profile can be updated/deleted through "
-        "this MCP; do not overwrite existing native OpenCode profiles. "
+        "this MCP; do not overwrite existing native OpenCode profiles. Name the "
+        "MCP tools such a profile needs in its mcp field; a read-only one has "
+        "none otherwise. "
         "Share runs carefully: separate orchestrators can view/control them, "
         "and simultaneous filesystem edits need separate Git worktrees. "
         "For code changes, run checks and request an independent review before "
@@ -1610,14 +1614,23 @@ async def create_profile(  # noqa: PLR0913 - explicit profile fields
     model: str | None = None,
     read_only: bool = True,
     steps: int = 80,
+    mcp: list[str] | None = None,
 ) -> str:
     """Create a reusable primary agent in mcp-*.md, never overwrite native profiles.
 
-    Read-only is the default: edit, execute and shell are denied, and the
-    profile may start only OpenCode's read-only explore subagent. Set
-    read_only=false explicitly for tool-using implementation profiles.
+    Read-only is the default: the profile can read and search files and the
+    web, ask questions and start OpenCode's read-only explore subagent, and
+    nothing else. Set read_only=false explicitly for implementation profiles.
     Optional model must be allowed, or omit it to inherit the configured
     runtime default at each launch.
+
+    ``mcp`` names the MCP tools the profile may use, as "server" (all its
+    tools) or "server/tool", where the tool may contain *, for example
+    ["pandatask/task_get", "pandatask/*_list"]. Server names are those in
+    OpenCode's configuration. The agent looks the tools up when it needs them,
+    so many of them do not fill its context. A read-only profile has none by
+    default and needs its tools named: choose only ones that change nothing.
+    With read_only=false, omit mcp for every server, or pass [] for none.
     """
     if not PROFILE_MUTATIONS_ENABLED:
         return json.dumps(
@@ -1636,6 +1649,7 @@ async def create_profile(  # noqa: PLR0913 - explicit profile fields
             model=selected,
             read_only=read_only,
             steps=steps,
+            mcp=mcp,
         )
     except (
         OSError,
@@ -1646,7 +1660,32 @@ async def create_profile(  # noqa: PLR0913 - explicit profile fields
         sqlite3.Error,
     ) as exc:
         return json.dumps({"ok": False, "error": str(exc)})
-    return json.dumps({"ok": True, **result})
+    return json.dumps({"ok": True, **result, **await _mcp_warning(mcp)})
+
+
+async def _mcp_warning(access: list[str] | None) -> dict[str, str]:
+    """Say so when a profile names an MCP server that OpenCode cannot offer.
+
+    It is no error: the server may belong to one project, or be off for now.
+    """
+    names = mcp_servers([item for item in access or () if item.strip() != ALL_SERVERS])
+    if not names:
+        return {}
+    try:
+        known = await controller.mcp_servers()
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+        return {"warning": f"could not check the MCP servers: {str(exc)[:200]}"}
+    problems = [
+        f"{name} is {known[name]}" if name in known else f"no server is named {name}"
+        for name in names
+        if known.get(name) != "connected"
+    ]
+    if not problems:
+        return {}
+    return {
+        "warning": f"{'; '.join(problems)}. OpenCode's MCP servers: "
+        f"{', '.join(sorted(known)) or 'none'}"
+    }
 
 
 @mcp.tool()
@@ -1660,11 +1699,14 @@ async def update_profile(  # noqa: PLR0913 - explicit optional profile fields
     clear_model: bool = False,
     read_only: bool | None = None,
     steps: int | None = None,
+    mcp: list[str] | None = None,
 ) -> str:
     """Update an MCP-owned profile only at its expected revision.
 
     Omitted fields are preserved; clear_model=true removes the per-profile
     override and returns the profile to runtime-default model selection.
+    ``mcp`` replaces the MCP tools the profile may use (see create_profile):
+    [] for none, or ["*"] for every server, which needs read_only=false.
     Existing native or externally edited profiles cannot be overwritten.
     """
     if not PROFILE_MUTATIONS_ENABLED:
@@ -1686,6 +1728,7 @@ async def update_profile(  # noqa: PLR0913 - explicit optional profile fields
             clear_model=clear_model,
             read_only=read_only,
             steps=steps,
+            mcp=mcp,
         )
     except (
         OSError,
@@ -1696,7 +1739,7 @@ async def update_profile(  # noqa: PLR0913 - explicit optional profile fields
         sqlite3.Error,
     ) as exc:
         return json.dumps({"ok": False, "error": str(exc)})
-    return json.dumps({"ok": True, **result})
+    return json.dumps({"ok": True, **result, **await _mcp_warning(mcp)})
 
 
 @mcp.tool()
@@ -1869,6 +1912,21 @@ class _HttpServer(uvicorn.Server):
         await super().shutdown(sockets)
 
 
+def _refresh_profiles() -> None:
+    """Give profiles written by an earlier version this version's rules."""
+    if not PROFILE_MUTATIONS_ENABLED:
+        return
+    log = logging.getLogger(__name__)
+    try:
+        result = PROFILE_STORE.refresh()
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        log.warning("Could not refresh the managed profiles: %s", exc)
+        return
+    for outcome, names in result.items():
+        if names:
+            log.warning("Managed profiles %s: %s", outcome, ", ".join(names))
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse arguments and run the MCP server on the selected transport."""
     parser = argparse.ArgumentParser(description="Subcontractor MCP server")
@@ -1882,6 +1940,7 @@ def main(argv: list[str] | None = None) -> None:
         "--port", type=int, default=int(os.environ.get("MCP_PORT", "8090"))
     )
     args = parser.parse_args(argv)
+    _refresh_profiles()
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")

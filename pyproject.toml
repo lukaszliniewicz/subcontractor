@@ -1,6 +1,6 @@
 [project]
 name = "subcontractor"
-version = "0.11.1"
+version = "0.12.0"
 description = "MCP server that hands work to coding agents (OpenCode for now) and supervises them"
 readme = "README.md"
 license = "MIT"
