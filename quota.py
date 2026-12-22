@@ -1,19 +1,24 @@
-"""What is left of the OpenCode Go quota, and what that means for a model.
+"""What is left of a subscription's quota, and what that means for a model.
 
-OpenCode reads the figures from its Console, for the account its server is
-signed in to. They cover OpenCode Go only: other providers do not report
-theirs through OpenCode, and Go's free models have a limit of their own.
+Two subscriptions report theirs. OpenCode reads the figures for OpenCode Go
+from its Console, for the account its server is signed in to; Go's free models
+have a limit of their own, which it does not report. Codex gives those of the
+account it is signed in to. Other providers report none through OpenCode.
 """
 
 from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, cast
 
 GO_PROVIDER = "opencode-go"
+CODEX_PROVIDER = "codex"
+_HOUR_MINUTES = 60
+_DAY_MINUTES = 24 * _HOUR_MINUTES
+_FULL_PERCENT = 100
 _NOT_SIGNED_IN = (
     "OpenCode is not signed in to an OpenCode account in this service's database; "
     "a Go API key alone does not give access to the figures"
@@ -79,6 +84,47 @@ def read_go_quota(body: object) -> tuple[QuotaWindow, ...]:
     return tuple(windows)
 
 
+def _span(minutes: float | None, position: str) -> str:
+    """Name a window by its length, as Codex gives no names."""
+    if not minutes:
+        return position
+    if minutes % _DAY_MINUTES == 0:
+        days = int(minutes // _DAY_MINUTES)
+        return "weekly" if days == 7 else f"{days} days"  # noqa: PLR2004
+    return f"{minutes / _HOUR_MINUTES:g} hours"
+
+
+def read_codex_quota(reply: dict[str, Any]) -> tuple[QuotaWindow, ...]:
+    """Read the windows from Codex's rate-limit reply."""
+    raw = reply.get("rateLimits")
+    limits = cast("dict[str, Any]", raw) if isinstance(raw, dict) else {}
+    # Set once a limit is reached, whichever window it belongs to.
+    reached = bool(limits.get("rateLimitReachedType")) or (
+        reply.get("ordinaryUsageAllowed") is False
+    )
+    windows: list[QuotaWindow] = []
+    for position in ("primary", "secondary"):
+        values = limits.get(position)
+        if not isinstance(values, dict):
+            continue
+        meter = cast("dict[str, Any]", values)
+        percent, resets_at = (
+            _number(meter.get("usedPercent")),
+            _number(meter.get("resetsAt")),
+        )
+        if percent is None or resets_at is None:
+            continue
+        name = _span(_number(meter.get("windowDurationMins")), position)
+        windows.append(QuotaWindow(name, percent, percent >= _FULL_PERCENT, resets_at))
+    if not windows:
+        message = "Codex reported no limits for this account"
+        raise QuotaUnavailableError(message)
+    if reached and not any(item.limited for item in windows):
+        fullest = max(windows, key=lambda item: item.used_percent)
+        windows = [replace(item, limited=item is fullest) for item in windows]
+    return tuple(windows)
+
+
 def quota_report(
     model: str,
     quota: tuple[QuotaWindow, ...] | QuotaUnavailableError,
@@ -86,20 +132,26 @@ def quota_report(
     free_models: frozenset[str],
     fallbacks: tuple[str, ...],
 ) -> dict[str, Any]:
-    """Say whether ``model`` can be used now, as far as the quota goes."""
+    """Say whether ``model`` can be used now, as far as the quota goes.
 
-    def draws_on_go(item: str) -> bool:
+    ``quota`` is the one of the model's own subscription, or that of OpenCode
+    Go when it has none.
+    """
+    provider = model.partition("/")[0]
+    source = CODEX_PROVIDER if provider == CODEX_PROVIDER else GO_PROVIDER
+
+    def draws_on_quota(item: str) -> bool:
         name = item.partition("#")[0]
-        return name.partition("/")[0] == GO_PROVIDER and name not in free_models
+        return name.partition("/")[0] == source and name not in free_models
 
-    report: dict[str, Any] = {"model": model}
+    report: dict[str, Any] = {"model": model, "quota_of": source}
     if isinstance(quota, QuotaUnavailableError):
-        report["go_quota"] = None
-        report["go_quota_unavailable"] = str(quota)
+        report["quota"] = None
+        report["quota_unavailable"] = str(quota)
     else:
         now = time.time()
-        report["go_quota"] = {item.name: item.describe(now) for item in quota}
-    if not draws_on_go(model):
+        report["quota"] = {item.name: item.describe(now) for item in quota}
+    if not draws_on_quota(model):
         free = model.partition("#")[0] in free_models
         report["status"] = "not_reported"
         report["note"] = (
@@ -115,12 +167,22 @@ def quota_report(
         report["available_at"] = datetime.fromtimestamp(
             max(item.resets_at for item in spent), UTC
         ).isoformat(timespec="seconds")
-        report["alternatives"] = [item for item in fallbacks if not draws_on_go(item)]
-        report["note"] = (
-            "a run on this model switches to the first alternative by itself"
-            if report["alternatives"]
-            else "no fallback model is unaffected, so a run on this model would fail"
-        )
+        report["alternatives"] = [
+            item for item in fallbacks if not draws_on_quota(item)
+        ]
+        if source == CODEX_PROVIDER:
+            report["note"] = (
+                "a run on this model would fail: runs in Codex cannot switch to "
+                "another provider, so start one with an alternative instead"
+            )
+        elif report["alternatives"]:
+            report["note"] = (
+                "a run on this model switches to the first alternative by itself"
+            )
+        else:
+            report["note"] = (
+                "no fallback model is unaffected, so a run on this model would fail"
+            )
     else:
         report["status"] = "available"
     return report

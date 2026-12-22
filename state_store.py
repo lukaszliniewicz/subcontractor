@@ -220,15 +220,15 @@ class RunStore:
         *,
         limit: int = 20,
         offset: int = 0,
-        database: tuple[str, str] | None = None,
+        database: tuple[str, set[str]] | None = None,
     ) -> list[str]:
         """Find old inactive rows; never select live or unconfirmed phases.
 
-        ``database`` limits them to runs in one OpenCode database: its file,
-        and the file that rows naming none are in.
+        ``database`` limits them to runs in certain session databases: the one
+        that rows naming none are in, and those wanted.
         """
         cutoff = _sqlite_utc_cutoff(cutoff_timestamp)
-        file, unnamed = database or ("", "")
+        unnamed, wanted = database or ("", set[str]())
         with closing(self._connect()) as db:
             rows = cast(
                 "list[tuple[str]]",
@@ -237,14 +237,15 @@ class RunStore:
                     "(CASE WHEN json_valid(payload) THEN "
                     "json_extract(payload, '$.phase') END) IN (?, ?, ?, ?) "
                     "AND (? OR (CASE WHEN json_valid(payload) THEN "
-                    "coalesce(json_extract(payload, '$.database'), ?) END) = ?) "
+                    "coalesce(json_extract(payload, '$.database'), ?) END) IN "
+                    "(SELECT value FROM json_each(?))) "
                     "ORDER BY updated_at ASC, run_id ASC LIMIT ? OFFSET ?",
                     (
                         cutoff,
                         *_PRUNABLE_PHASES,
                         database is None,
                         unnamed,
-                        file,
+                        json.dumps(sorted(wanted)),
                         limit,
                         offset,
                     ),

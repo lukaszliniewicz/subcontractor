@@ -1,0 +1,864 @@
+"""Codex threads, presented as the sessions the controller works with.
+
+The controller drives a run through OpenCode's session routes. ``CodexBackend``
+answers the same routes for sessions that live in Codex, so waiting, retries,
+stall recovery, cancelling and retention work alike for both. A Codex session
+is a thread; its ID is the thread's, behind ``codex_``.
+
+What a thread looks like as a session:
+
+* Each turn becomes the user messages that went into it, one assistant message
+  (text, reasoning and tool calls in order) and, once it ends, an ``idle``
+  message with the outcome. Turn IDs sort by time, so the messages' do too.
+* ``plan`` runs read-only and never asks. ``build`` may write in its folder and
+  asks before it does more; the question is a pending permission.
+* A prompt sent while a turn runs either steers it or waits here for its end.
+  Waiting prompts are not saved: a restart of the service loses them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import re
+import secrets
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+import httpx
+
+from codex_client import CodexClient, CodexError
+
+CODEX_PROVIDER = "codex"
+SESSION_PREFIX = "codex_"
+CODEX_AGENTS = ("plan", "build")
+CODEX_SUBAGENT_SETTINGS = ("inherit", "all", "none")
+
+_SESSION_ROUTE = re.compile(r"/api/session/([^/]+)(?:/(\w+)(?:/([^/]+)(?:/reply)?)?)?")
+_PLAN_INSTRUCTIONS = (
+    "You work read-only here: investigate and report, and do not try to change "
+    "files or settings."
+)
+_READ_TIMEOUT_S = 60.0
+_DECISIONS = {"once": "accept", "always": "acceptForSession", "reject": "decline"}
+_OUTCOMES = {
+    "completed": "succeeded",
+    "failed": "failed",
+    "interrupted": "interrupted",
+}
+_TOOL_STATES = {
+    "inProgress": "running",
+    "completed": "completed",
+    "failed": "error",
+    "declined": "error",
+    "interrupted": "error",
+}
+# Codex's error kinds in the words the controller's retry rules know.
+_ERROR_TYPES = {
+    "usageLimitExceeded": "provider.quota",
+    "sessionBudgetExceeded": "provider.quota",
+    "apiKeySpendLimitExceeded": "provider.quota",
+    "projectSpendLimitExceeded": "provider.quota",
+    "organizationSpendLimitExceeded": "provider.quota",
+    "gatewaySpendLimitExceeded": "provider.quota",
+    "rateLimitExceeded": "provider.rate-limit",
+    "serverOverloaded": "provider.rate-limit",
+    "flexUnavailable": "provider.rate-limit",
+    "policyCapacityUnavailable": "provider.rate-limit",
+    "modelNotFound": "provider.no-route",
+    "unauthorized": "provider.auth",
+    "contextWindowExceeded": "provider.context-exceeded",
+    "badRequest": "provider.invalid-request",
+}
+_SERVER_ERRORS = frozenset(
+    {
+        "internalServerError",
+        "httpConnectionFailed",
+        "responseStreamConnectionFailed",
+        "responseStreamDisconnected",
+        "responseTooManyFailedAttempts",
+    }
+)
+_BAD_GATEWAY = 502
+# Streamed text: the kind of item it belongs to, and where it is collected.
+_DELTAS = {
+    "item/agentMessage/delta": ("agentMessage", "text"),
+    "item/reasoning/textDelta": ("reasoning", "thought"),
+    "item/reasoning/summaryTextDelta": ("reasoning", "thought"),
+}
+
+
+def is_codex_session(session_id: object) -> bool:
+    """Whether a session ID names a Codex thread."""
+    return isinstance(session_id, str) and session_id.startswith(SESSION_PREFIX)
+
+
+def is_codex_model(model: str) -> bool:
+    """Whether a model ID names one of Codex's models."""
+    return model.partition("/")[0] == CODEX_PROVIDER
+
+
+def handles(path: str, body: dict[str, Any] | None, params: dict[str, str]) -> bool:
+    """Whether a session request is for Codex rather than OpenCode."""
+    if path == "/api/session":
+        model = _dict((body or {}).get("model"))
+        return model.get("providerID") == CODEX_PROVIDER or is_codex_session(
+            params.get("parentID")
+        )
+    return path.startswith(f"/api/session/{SESSION_PREFIX}")
+
+
+def _dict(value: object) -> dict[str, Any]:
+    return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
+
+
+def _list(value: object) -> list[Any]:
+    return cast("list[Any]", value) if isinstance(value, list) else []
+
+
+def _now_ms() -> float:
+    return time.time() * 1000
+
+
+def _time_id() -> str:
+    """A new ID in the form of Codex's own, which sort by time."""
+    stamp = f"{int(_now_ms()):012x}"
+    tail = secrets.token_hex(9)
+    return f"{stamp[:8]}-{stamp[8:]}-7{tail[:3]}-a{tail[3:6]}-{tail[6:]}"
+
+
+def _turn_error(raw: object) -> dict[str, Any]:
+    """Codex's error on a turn, in OpenCode's form."""
+    error = _dict(raw)
+    info = error.get("codexErrorInfo")
+    details = _dict(info)
+    kind = info if isinstance(info, str) else next(iter(details), "other")
+    result: dict[str, Any] = {
+        "type": _ERROR_TYPES.get(kind, f"codex.{kind}"),
+        "message": str(error.get("message") or "Codex reported no reason"),
+    }
+    if kind in _SERVER_ERRORS:
+        status = _dict(details.get(kind)).get("httpStatusCode")
+        result["status"] = status if type(status) is int else _BAD_GATEWAY
+    return result
+
+
+@dataclass(slots=True)
+class _Turn:
+    """One turn of a thread, live or read back."""
+
+    id: str
+    started_ms: float
+    status: str = "inProgress"
+    ended_ms: float | None = None
+    error: object = None
+    prompts: list[dict[str, Any]] = field(default_factory=list)
+    items: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def active(self) -> bool:
+        return self.status == "inProgress"
+
+    def end(
+        self, status: str, error: object = None, at_ms: float | None = None
+    ) -> None:
+        self.status = status
+        self.error = error
+        # Later than every prompt in it, also where Codex counts whole seconds.
+        latest = max([self.started_ms, *(item["created"] for item in self.prompts)])
+        self.ended_ms = max(at_ms if at_ms is not None else _now_ms(), latest + 1)
+
+    def observe(self, item: dict[str, Any], at_ms: float) -> None:
+        """Take in an item, or a newer version of one."""
+        item_id = str(item.get("id"))
+        if item.get("type") != "userMessage":
+            known = self.items.get(item_id, {})
+            # Text that has streamed in stays until the finished item has it.
+            kept = {key: known[key] for key in ("text", "thought") if known.get(key)}
+            self.items[item_id] = {**kept, **{k: v for k, v in item.items() if v}}
+            return
+        prompt_id = str(item.get("clientId") or item_id)
+        if all(known["id"] != prompt_id for known in self.prompts):
+            text = "\n".join(
+                str(part.get("text"))
+                for part in map(_dict, _list(item.get("content")))
+                if part.get("type") == "text"
+            )
+            self.prompts.append({"id": prompt_id, "created": at_ms, "text": text})
+
+    def messages(self, model: dict[str, str]) -> list[dict[str, Any]]:
+        """Describe the turn in session messages."""
+        result: list[dict[str, Any]] = [
+            {
+                "id": item["id"],
+                "type": "user",
+                "time": {"created": item["created"]},
+                "text": item["text"],
+            }
+            for item in self.prompts
+        ]
+        content: list[dict[str, Any]] = []
+        for number, item in enumerate(self.items.values()):
+            if item.get("type") == "contextCompaction":
+                result.append(
+                    {
+                        "id": f"{self.id}-c{number:06d}",
+                        "type": "compaction",
+                        "status": "completed",
+                        "model": model,
+                        "time": {"created": self.started_ms},
+                    }
+                )
+            elif part := _content_part(item, turn_active=self.active):
+                if part["type"] == "text" and any(
+                    earlier["type"] == "text" for earlier in content
+                ):
+                    part["text"] = f"\n\n{part['text']}"
+                content.append(part)
+        if content:
+            result.append(
+                {
+                    "id": f"{self.id}-m",
+                    "type": "assistant",
+                    "time": {"created": self.started_ms},
+                    "model": model,
+                    "content": content,
+                }
+            )
+        if not self.active:
+            idle: dict[str, Any] = {
+                "id": f"{self.id}-z",
+                "type": "idle",
+                "time": {"created": self.ended_ms},
+                "outcome": _OUTCOMES.get(self.status, "interrupted"),
+            }
+            if self.status == "failed":
+                idle["error"] = _turn_error(self.error)
+            result.append(idle)
+        return result
+
+
+def _content_part(item: dict[str, Any], *, turn_active: bool) -> dict[str, Any] | None:
+    """One item of a turn as part of an assistant message."""
+    kind = str(item.get("type"))
+    if kind in {"agentMessage", "plan"}:
+        text = item.get("text")
+        return {"type": "text", "text": text} if text else None
+    if kind == "reasoning":
+        text = item.get("thought") or "\n".join(
+            str(part)
+            for part in [*_list(item.get("summary")), *_list(item.get("content"))]
+        )
+        return {"type": "reasoning", "text": text} if text else None
+    names = {
+        "commandExecution": "shell",
+        "fileChange": "edit",
+        "collabAgentToolCall": "subagent",
+        "webSearch": "websearch",
+        "mcpToolCall": f"{item.get('server')}_{item.get('tool')}",
+        "dynamicToolCall": str(item.get("tool")),
+    }
+    if kind not in names:
+        return None
+    state = _TOOL_STATES.get(str(item.get("status")), "completed")
+    if state == "running" and not turn_active:
+        state = "error"
+    return {
+        "type": "tool",
+        "id": item.get("id"),
+        "name": names[kind],
+        "state": {"status": state},
+    }
+
+
+@dataclass(slots=True)
+class _Thread:
+    """What is known of one thread."""
+
+    id: str
+    directory: str = ""
+    model: str = ""
+    effort: str | None = None
+    agent: str = "build"
+    subagents: str = "inherit"
+    parent: str | None = None
+    title: str = ""
+    created_ms: float = field(default_factory=_now_ms)
+    # Whether the running app-server has it open, and whether its past is here.
+    loaded: bool = False
+    known: bool = False
+    turns: list[_Turn] = field(default_factory=list)
+    children: list[str] = field(default_factory=list)
+    queue: list[dict[str, Any]] = field(default_factory=list)
+    approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
+    usage: dict[str, Any] | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def active_turn(self) -> _Turn | None:
+        return self.turns[-1] if self.turns and self.turns[-1].active else None
+
+    def turn(self, turn_id: str) -> _Turn:
+        """Find a turn, or add one that Codex has begun."""
+        for turn in reversed(self.turns):
+            if turn.id == turn_id:
+                return turn
+        turn = _Turn(turn_id, _now_ms())
+        self.turns.append(turn)
+        return turn
+
+    def settings(self) -> dict[str, Any]:
+        """How Codex is to run this thread's agent."""
+        read_only = self.agent == "plan"
+        settings: dict[str, Any] = {
+            "cwd": self.directory,
+            "sandbox": "read-only" if read_only else "workspace-write",
+            "approvalPolicy": "never" if read_only else "on-request",
+        }
+        if self.model:
+            settings["model"] = self.model
+        if read_only:
+            settings["developerInstructions"] = _PLAN_INSTRUCTIONS
+        if self.subagents == "none":
+            settings["config"] = {"features": {"multi_agent": False}}
+        return settings
+
+    def info(self) -> dict[str, Any]:
+        """Describe the thread as a session."""
+        times: dict[str, Any] = {"created": self.created_ms}
+        outcome = None
+        if self.turns:
+            times["busy"] = self.turns[-1].started_ms
+        if ended := [turn for turn in self.turns if not turn.active]:
+            times["idle"] = ended[-1].ended_ms
+            outcome = _OUTCOMES.get(ended[-1].status, "interrupted")
+        info: dict[str, Any] = {
+            "id": SESSION_PREFIX + self.id,
+            "title": self.title,
+            "location": {"directory": self.directory},
+            "time": times,
+            "model": self.model_ref(),
+            "agent": self.agent,
+        }
+        if self.parent:
+            info["parentID"] = SESSION_PREFIX + self.parent
+        if outcome:
+            info["outcome"] = outcome
+        if self.usage is not None:
+            counts = {
+                key: int(value)
+                for key, value in self.usage.items()
+                if isinstance(value, (int, float))
+            }
+            cached = counts.get("cachedInputTokens", 0)
+            written = counts.get("cacheWriteInputTokens", 0)
+            reasoning = counts.get("reasoningOutputTokens", 0)
+            info["cost"] = 0
+            info["tokens"] = {
+                "input": max(0, counts.get("inputTokens", 0) - cached - written),
+                "output": max(0, counts.get("outputTokens", 0) - reasoning),
+                "reasoning": reasoning,
+                "cache": {"read": cached, "write": written},
+            }
+        return info
+
+    def model_ref(self) -> dict[str, str]:
+        reference = {"providerID": CODEX_PROVIDER, "id": self.model or "unknown"}
+        if self.effort:
+            reference["variant"] = self.effort
+        return reference
+
+
+class CodexBackend:
+    """Answers the controller's session requests from Codex."""
+
+    def __init__(self, binary: str = "codex") -> None:
+        """Codex starts with the first request that needs it."""
+        self.client = CodexClient(
+            binary, self._notified, self._requested, self._stopped
+        )
+        self._threads: dict[str, _Thread] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    # -- what the controller calls ----------------------------------------
+
+    def adopt(
+        self, session_id: str, *, directory: str, agent: str, model: str, subagents: str
+    ) -> None:
+        """Remember how a saved run's thread was set up; Codex does not tell."""
+        thread = self._thread(session_id.removeprefix(SESSION_PREFIX))
+        thread.directory, thread.agent = directory, agent
+        thread.subagents = subagents
+        name, _, effort = model.partition("/")[2].partition("#")
+        thread.model, thread.effort = name, effort or None
+
+    def active(self) -> dict[str, Any]:
+        """Sessions with a turn in progress or about to start."""
+        return {
+            SESSION_PREFIX + thread.id: {}
+            for thread in self._threads.values()
+            if thread.active_turn is not None or thread.queue
+        }
+
+    async def models(self) -> list[dict[str, Any]]:
+        """Codex's models in the form of OpenCode's model list."""
+        records: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            page = await self._read("model/list", {"cursor": cursor} if cursor else {})
+            records.extend(
+                {
+                    "providerID": CODEX_PROVIDER,
+                    "id": item.get("id"),
+                    "name": item.get("displayName"),
+                    "enabled": item.get("hidden") is not True,
+                    "status": "active",
+                    "variants": [
+                        {"id": _dict(option).get("reasoningEffort")}
+                        for option in _list(item.get("supportedReasoningEfforts"))
+                    ],
+                    "capabilities": {
+                        "tools": True,
+                        "input": _list(item.get("inputModalities")),
+                    },
+                }
+                for item in map(_dict, _list(page.get("data")))
+            )
+            following = page.get("nextCursor")
+            if not isinstance(following, str) or following == cursor:
+                return records
+            cursor = following
+
+    async def rate_limits(self) -> dict[str, Any]:
+        """What Codex says of the account's limits."""
+        return await self._read("account/rateLimits/read", None)
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        """Answer one session request, raising what an HTTP client would."""
+        request = httpx.Request(method, f"http://codex{path}")
+        try:
+            data = await self._route(method, path, body or {}, params or {})
+            response = httpx.Response(200, json={"data": data}, request=request)
+        except KeyError:
+            response = httpx.Response(404, request=request)
+        except CodexError as exc:
+            # Codex refused, so nothing has happened.
+            response = httpx.Response(
+                400, json={"message": exc.message}, request=request
+            )
+        response.raise_for_status()
+        return response
+
+    async def close(self) -> None:
+        """Stop Codex and whatever is still being sent."""
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.client.close()
+
+    # -- routes -----------------------------------------------------------
+
+    async def _route(  # noqa: C901, PLR0911, PLR0912 - one line per route
+        self, method: str, path: str, body: dict[str, Any], params: dict[str, str]
+    ) -> object:
+        if path == "/api/session":
+            if method == "POST":
+                return await self._create(body)
+            return await self._children(params["parentID"])
+        found = _SESSION_ROUTE.fullmatch(path)
+        if found is None:
+            raise KeyError(path)
+        session_id, part, item = found.groups()
+        match method, part:
+            case "DELETE", None:
+                return await self._delete(session_id)
+            case "GET", None:
+                return (await self._known(session_id)).info()
+            case "GET", "message":
+                thread = await self._known(session_id)
+                model = thread.model_ref()
+                messages = [m for t in thread.turns for m in t.messages(model)]
+                return messages[::-1]
+            case "GET", "inbox":
+                thread = await self._known(session_id)
+                return [{"id": entry["id"], "type": "user"} for entry in thread.queue]
+            case "DELETE", "inbox":
+                return await self._withdraw(await self._known(session_id), item)
+            case "GET", "permission":
+                thread = await self._known(session_id)
+                return [entry["shown"] for entry in thread.approvals.values()]
+            case "POST", "permission":
+                return await self._decide(session_id, str(item), body)
+            case "GET", "form":
+                return []
+            case "POST", "model":
+                thread = await self._known(session_id)
+                model = _dict(body.get("model"))
+                thread.model, thread.effort = model["id"], model.get("variant")
+                return {}
+            case "POST", "interrupt":
+                return {"interrupted": await self._interrupt(session_id)}
+            case "POST", "prompt":
+                return await self._prompt(
+                    await self._known(session_id), body["text"], body["delivery"]
+                )
+            case _:
+                raise KeyError(path)
+
+    async def _children(self, session_id: str) -> list[dict[str, Any]]:
+        parent = await self._known(session_id)
+        children: list[dict[str, Any]] = []
+        for child in parent.children:
+            # Codex may have dropped one, which leaves nothing to look after.
+            with contextlib.suppress(KeyError):
+                children.append((await self._known(child)).info())
+        return children
+
+    async def _create(self, body: dict[str, Any]) -> dict[str, Any]:
+        model = _dict(body.get("model"))
+        draft = _Thread(
+            "",
+            directory=str(_dict(body.get("location")).get("directory")),
+            model=str(model.get("id")),
+            effort=model.get("variant"),
+            agent=str(body.get("agent")),
+            subagents=str(body.get("subagents") or "inherit"),
+            title=str(body.get("title") or ""),
+            loaded=True,
+            known=True,
+        )
+        started = await self.client.call("thread/start", draft.settings())
+        draft.id = str(_dict(started.get("thread"))["id"])
+        self._threads[draft.id] = draft
+        return draft.info()
+
+    async def _delete(self, session_id: str) -> dict[str, Any]:
+        thread = await self._known(session_id)
+        if not thread.turns:
+            # Codex saves a thread with its first turn; before that there is
+            # nothing to delete.
+            self._threads.pop(thread.id, None)
+            return {}
+        try:
+            await self.client.call("thread/delete", {"threadId": thread.id})
+        except CodexError as exc:
+            if not _names_no_thread(exc):
+                raise
+        self._threads.pop(thread.id, None)
+        return {}
+
+    async def _prompt(
+        self, thread: _Thread, text: str, delivery: str
+    ) -> dict[str, Any]:
+        entry = {"id": f"msg_{_time_id()}", "created": _now_ms(), "text": text}
+        async with thread.lock:
+            turn = thread.active_turn
+            if turn is None:
+                await self._start_turn(thread, entry)
+            elif delivery != "steer" or not await self._steer(thread, turn, entry):
+                thread.queue.append(entry)
+                if thread.active_turn is None:
+                    # It ended meanwhile, before there was anything to follow.
+                    self._run(self._start_queued(thread))
+        return {"id": entry["id"], "type": "user", "timeCreated": entry["created"]}
+
+    async def _steer(self, thread: _Thread, turn: _Turn, entry: dict[str, Any]) -> bool:
+        """Add a prompt to a running turn; False when that turn takes none."""
+        turn.prompts.append(entry)
+        try:
+            await self.client.call(
+                "turn/steer",
+                {
+                    "threadId": thread.id,
+                    "expectedTurnId": turn.id,
+                    "clientUserMessageId": entry["id"],
+                    "input": [{"type": "text", "text": entry["text"]}],
+                },
+            )
+        except CodexError:
+            turn.prompts.remove(entry)
+            return False
+        return True
+
+    async def _start_turn(self, thread: _Thread, entry: dict[str, Any]) -> None:
+        params: dict[str, Any] = {
+            "threadId": thread.id,
+            "clientUserMessageId": entry["id"],
+            "input": [{"type": "text", "text": entry["text"]}],
+        }
+        if thread.model:
+            params["model"] = thread.model
+        if thread.effort:
+            params["effort"] = thread.effort
+        if not thread.loaded:
+            await self._resume(thread)
+        try:
+            started = await self.client.call("turn/start", params)
+        except CodexError as exc:
+            if not _names_no_thread(exc):
+                raise
+            # Codex closes threads that nobody has used for a while.
+            await self._resume(thread)
+            started = await self.client.call("turn/start", params)
+        turn = thread.turn(str(_dict(started.get("turn"))["id"]))
+        turn.started_ms = entry["created"]
+        turn.prompts = [
+            entry,
+            *(item for item in turn.prompts if item["id"] != entry["id"]),
+        ]
+
+    async def _resume(self, thread: _Thread) -> None:
+        await self.client.call(
+            "thread/resume",
+            {"threadId": thread.id, "excludeTurns": True, **thread.settings()},
+        )
+        thread.loaded = True
+
+    async def _start_queued(self, thread: _Thread) -> None:
+        """Start the next waiting prompt once the turn before it has ended."""
+        async with thread.lock:
+            if thread.active_turn is not None or not thread.queue:
+                return
+            # It stays in the queue until its turn exists: a thread with
+            # neither would look finished.
+            entry = thread.queue[0]
+            try:
+                await self._start_turn(thread, entry)
+            except (CodexError, httpx.HTTPError) as exc:
+                # It was accepted, so its failure has to show as a turn's.
+                turn = _Turn(_time_id(), entry["created"], prompts=[entry])
+                turn.end("failed", {"message": f"the prompt was not started: {exc}"})
+                thread.turns.append(turn)
+            if entry in thread.queue:
+                thread.queue.remove(entry)
+
+    @staticmethod
+    async def _withdraw(thread: _Thread, prompt_id: str) -> dict[str, Any]:
+        """Drop a waiting prompt, unless its turn has begun by now."""
+        async with thread.lock:
+            kept = [entry for entry in thread.queue if entry["id"] != prompt_id]
+            if len(kept) == len(thread.queue):
+                raise KeyError(prompt_id)
+            thread.queue = kept
+        return {}
+
+    async def _interrupt(self, session_id: str) -> bool:
+        thread = await self._known(session_id)
+        turn = thread.active_turn
+        if turn is None:
+            return False
+        try:
+            await self.client.call(
+                "turn/interrupt", {"threadId": thread.id, "turnId": turn.id}
+            )
+        except CodexError:
+            if turn.active:
+                raise
+            return False
+        return True
+
+    async def _decide(
+        self, session_id: str, approval_id: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        thread = await self._known(session_id)
+        entry = thread.approvals.pop(approval_id)
+        decision = _DECISIONS[str(body.get("decision"))]
+        self.client.answer(entry["request"], {"decision": decision})
+        return {}
+
+    # -- threads ----------------------------------------------------------
+
+    def _thread(self, thread_id: str) -> _Thread:
+        return self._threads.setdefault(thread_id, _Thread(thread_id))
+
+    async def _known(self, session_id: str) -> _Thread:
+        """Return a thread with its past, read back from Codex if need be."""
+        thread = self._thread(session_id.removeprefix(SESSION_PREFIX))
+        if thread.known:
+            return thread
+        async with thread.lock:
+            if not thread.known:
+                try:
+                    reply = await self._read(
+                        "thread/read", {"threadId": thread.id, "includeTurns": True}
+                    )
+                except CodexError as exc:
+                    if _names_no_thread(exc):
+                        self._threads.pop(thread.id, None)
+                        raise KeyError(session_id) from exc
+                    raise
+                self._restore(thread, _dict(reply.get("thread")))
+        return thread
+
+    def _restore(self, thread: _Thread, saved: dict[str, Any]) -> None:
+        thread.directory = thread.directory or str(saved.get("cwd") or "")
+        thread.model = thread.model or str(saved.get("model") or "")
+        thread.parent = thread.parent or saved.get("parentThreadId")
+        thread.created_ms = float(saved.get("createdAt") or 0) * 1000
+        live = {turn.id for turn in thread.turns}
+        past: list[_Turn] = []
+        for raw in map(_dict, _list(saved.get("turns"))):
+            if raw.get("id") in live:
+                continue
+            started_ms = float(raw.get("startedAt") or 0) * 1000
+            turn = _Turn(str(raw.get("id")), started_ms)
+            for item in map(_dict, _list(raw.get("items"))):
+                turn.observe(item, started_ms)
+                self._observe_children(thread, item)
+            # Codex was not running, so a turn still marked as in progress
+            # was cut off.
+            status = str(raw.get("status"))
+            turn.end(
+                "interrupted" if status == "inProgress" else status,
+                raw.get("error"),
+                float(raw.get("completedAt") or raw.get("startedAt") or 0) * 1000,
+            )
+            past.append(turn)
+        thread.turns = [*past, *thread.turns]
+        thread.known = True
+
+    def _observe_children(self, thread: _Thread, item: dict[str, Any]) -> None:
+        """Note the subagents an item names."""
+        ids = [item.get("agentThreadId"), *_list(item.get("receiverThreadIds"))]
+        for child_id in ids:
+            if not isinstance(child_id, str) or child_id in {thread.id, thread.parent}:
+                continue
+            if child_id not in thread.children:
+                thread.children.append(child_id)
+                child = self._thread(child_id)
+                child.parent = thread.id
+                child.directory = child.directory or thread.directory
+                child.agent = "subagent"
+                child.model = child.model or str(item.get("model") or thread.model)
+                # Its turns arrive here from the first on.
+                child.known = child.loaded = thread.loaded
+
+    # -- what Codex sends -------------------------------------------------
+
+    def _notified(self, method: str, params: dict[str, Any]) -> None:
+        thread_id = params.get("threadId")
+        if not isinstance(thread_id, str):
+            return
+        thread = self._thread(thread_id)
+        if method in _DELTAS:
+            self._extend(thread, params, *_DELTAS[method])
+            return
+        now = _now_ms()
+        turn_id = params.get("turnId") or _dict(params.get("turn")).get("id")
+        match method:
+            case "turn/started":
+                thread.turn(str(turn_id))
+            case "item/started" | "item/completed":
+                item = _dict(params.get("item"))
+                thread.turn(str(turn_id)).observe(item, now)
+                self._observe_children(thread, item)
+            case "turn/completed":
+                raw = _dict(params.get("turn"))
+                thread.turn(str(turn_id)).end(
+                    str(raw.get("status")), raw.get("error"), now
+                )
+                thread.approvals.clear()
+                if thread.queue:
+                    self._run(self._start_queued(thread))
+            case "thread/tokenUsage/updated":
+                thread.usage = _dict(_dict(params.get("tokenUsage")).get("total"))
+            case "serverRequest/resolved":
+                thread.approvals = {
+                    key: entry
+                    for key, entry in thread.approvals.items()
+                    if entry["request"] != params.get("requestId")
+                }
+            case "thread/closed":
+                thread.loaded = False
+            case _:
+                pass
+
+    @staticmethod
+    def _extend(thread: _Thread, params: dict[str, Any], kind: str, key: str) -> None:
+        items = thread.turn(str(params.get("turnId"))).items
+        item = items.setdefault(
+            str(params.get("itemId")), {"id": params.get("itemId"), "type": kind}
+        )
+        item[key] = f"{item.get(key) or ''}{params.get('delta') or ''}"
+
+    def _requested(
+        self, request_id: int | str, method: str, params: dict[str, Any]
+    ) -> None:
+        """Turn an approval into a pending permission, and decline the rest."""
+        actions = {
+            "item/commandExecution/requestApproval": "shell",
+            "item/fileChange/requestApproval": "edit",
+        }
+        if method in actions:
+            thread = self._thread(str(params.get("threadId")))
+            approval_id = f"per_{_time_id()}"
+            shown: dict[str, Any] = {
+                "id": approval_id,
+                "sessionID": SESSION_PREFIX + thread.id,
+                "action": actions[method],
+            }
+            for key in ("command", "cwd", "reason", "grantRoot"):
+                if params.get(key):
+                    shown[key] = params[key]
+            changed = _dict(
+                thread.turn(str(params.get("turnId"))).items.get(
+                    str(params.get("itemId"))
+                )
+            ).get("changes")
+            if changed:
+                shown["files"] = [_dict(entry).get("path") for entry in _list(changed)]
+            thread.approvals[approval_id] = {"request": request_id, "shown": shown}
+        elif method == "item/permissions/requestApproval":
+            self.client.answer(request_id, {"permissions": {}})
+        elif method == "mcpServer/elicitation/request":
+            self.client.answer(request_id, {"action": "decline"})
+        elif method == "item/tool/requestUserInput":
+            self.client.answer(request_id, {"answers": {}})
+        else:
+            self.client.refuse(request_id, f"{method} is not supported")
+
+    def _stopped(self) -> None:
+        """Codex has gone, and every turn it was running with it."""
+        for thread in self._threads.values():
+            thread.loaded = False
+            thread.approvals.clear()
+            thread.queue.clear()
+            if (turn := thread.active_turn) is not None:
+                turn.end("interrupted")
+
+    # -- helpers ----------------------------------------------------------
+
+    async def _read(self, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
+        return await self.client.call(method, params, _READ_TIMEOUT_S)
+
+    def _run(self, work: Any) -> None:  # noqa: ANN401 - a coroutine
+        task: asyncio.Task[None] = asyncio.create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._finished)
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logging.getLogger(__name__).error("Codex task failed", exc_info=exc)
+
+
+def _names_no_thread(exc: CodexError) -> bool:
+    """Whether Codex says that it has no such thread, or not open."""
+    text = exc.message.casefold()
+    return "thread" in text and ("not loaded" in text or "not found" in text)
+
+
+def is_installed(binary: str) -> bool:
+    """Whether ``binary`` can be started."""
+    return shutil.which(binary) is not None or Path(binary).is_file()

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, cast
 from mcp.server.mcpserver import MCPServer
 
 from child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
+from codex_backend import is_codex_model
 from controller import OpenCodeController, RunPhase, WaitUntil
 from dashboard import RunningDashboard, start_dashboard
 from model_policy import validate_model
@@ -294,6 +295,7 @@ controller = OpenCodeController(
     allowed_models=_initial_models(),
     model_ceiling=_host_model_ceiling(),
     model_access=MODEL_ACCESS,
+    codex_binary=os.environ.get("OPENCODE_SUBAGENTS_CODEX_BIN", "codex"),
 )
 
 
@@ -952,10 +954,11 @@ async def check_quota(model: str = "") -> str:
     Without ``model`` it checks the default one. ``status`` is ``available``,
     ``used_up`` (with ``available_at`` and the fallback ``alternatives`` that
     still work), ``not_reported`` (a free model or another provider) or
-    ``unknown``. ``go_quota`` gives the OpenCode Go figures: how much of the
-    rolling, weekly and monthly allowance is used, and when each resets. All
-    runs share it, so look before starting a batch or a long run. The figures
-    can be up to 30 seconds old.
+    ``unknown``. ``quota`` gives the figures of the subscription named in
+    ``quota_of`` (OpenCode Go, or Codex for its models): how much of each
+    period's allowance is used, and when it resets. All runs share it, so look
+    before starting a batch or a long run. The figures can be up to 30 seconds
+    old.
     """
     wanted = model.strip() or controller.model_policy.default
     try:
@@ -985,7 +988,11 @@ async def check_quota(model: str = "") -> str:
             )
     quota: tuple[QuotaWindow, ...] | QuotaUnavailableError
     try:
-        quota = await controller.go_quota()
+        quota = await (
+            controller.codex_quota()
+            if is_codex_model(wanted)
+            else controller.go_quota()
+        )
     except QuotaUnavailableError as exc:
         quota = exc
     report = quota_report(
@@ -1303,6 +1310,8 @@ async def configure_service(
     compaction_model: str | None = None,
     stall_minutes: int | None = None,
     opencode_database: str | None = None,
+    *,
+    codex: bool | None = None,
 ) -> str:
     """Read or change service settings; omit every argument to read them.
 
@@ -1329,6 +1338,11 @@ async def configure_service(
     its own provider sign-ins (the result says how). Applies from the next
     service restart; existing runs stay behind, readable but not continuable.
 
+    ``codex`` (default false): offer the models of the Codex CLI installed
+    here, as ``codex/<model>#<effort>``. Runs on them use the account Codex is
+    signed in to. Applies at once; the models still need to be allowed with
+    configure_models.
+
     Settings are saved and outlast restarts.
     """
     operations = _operations()
@@ -1341,6 +1355,8 @@ async def configure_service(
         result = await operations.set_stall_minutes(stall_minutes)
     if result.get("ok") and opencode_database is not None:
         result = await operations.set_opencode_database(opencode_database)
+    if result.get("ok") and codex is not None:
+        result = await operations.set_codex(codex)
     if result.get("ok"):
         result = {**result, **controller.service_settings()}
     return json.dumps(result)
