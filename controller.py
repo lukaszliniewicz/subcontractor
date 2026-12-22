@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import contextlib
 import difflib
+import json
 import logging
 import math
 import os
@@ -89,6 +90,67 @@ _MONITOR_REFRESH_TIMEOUT_S = 4.0
 # Bounds for the concurrent-run limit an operator may set.
 MAX_RUN_LIMIT = 500
 _SERVICE_SETTINGS_KEY = "service"
+# Which model writes a run's compaction summaries: "session" (the run's own
+# model), "opencode" (whatever OpenCode's configuration says) or a model ID.
+COMPACTION_SESSION = "session"
+_MAX_COMPACTION_IDS = 64
+# Three compactions within this many assistant steps is a compaction loop:
+# each pass freed too little of the context window to make progress.
+_COMPACTION_LOOP_STEPS = 60
+_COMPACTION_LOOP_COUNT = 3
+# Headings of OpenCode's compaction summary template, and of the hand-over
+# notes models write when they lose the thread after a compaction. A final
+# reply made of these is a note to a successor, not the deliverable.
+_TEMPLATE_HEADINGS = (
+    "objective",
+    "requirements",
+    "decisions",
+    "work state",
+    "next move",
+    "relevant files",
+    "important context",
+)
+_HANDOFF_HEADINGS = (
+    "what i did",
+    "what i have done",
+    "what is left",
+    "what's left",
+    "what remains",
+    "what to do next",
+    "remaining work",
+)
+# A heading is a short line of words, after markdown decoration is stripped.
+_HEADING_WORDS = re.compile(r"[A-Za-z']+(?: [A-Za-z']+)*")
+_MAX_HEADING_CHARS = 60
+REPLY_FLAGS = {
+    "empty_reply": (
+        "The final reply has no text. The agent may have stopped after a "
+        "compaction; ask it for its report with message_agent."
+    ),
+    "handoff_reply": (
+        "The final reply reads like a hand-over note (what was done, what is "
+        "left), not the requested result. Ask the agent to finish and deliver."
+    ),
+    "stalled": (
+        "The run made no progress for a long time and automatic recovery did "
+        "not revive it; interrupt it with message_agent or cancel it."
+    ),
+    "compaction_loop": (
+        "The run compacted its history repeatedly within a few steps, so "
+        "little context was freed each time; check compaction_model in "
+        "configure_service."
+    ),
+}
+_MAX_ID_CHARS = 128
+COMPACTION_OPENCODE = "opencode"
+# OpenCode summarises a session's history with the compaction agent's model
+# and fits the history into that model's window. A small-window compaction
+# model therefore digests only part of a large-window session's history each
+# time, and the session compacts again a few steps later. OpenCode falls back
+# to the session's own model when the compaction model cannot be resolved,
+# and its configuration cannot remove a model set elsewhere, so this
+# deliberately unresolvable name selects each session's own model.
+_SESSION_MODEL_SENTINEL = "opencode-subagents/session-model"
 # Monitor polls a newly completed run still gets, for text that lands after
 # the turn's end.
 _COMPLETION_SETTLE_POLLS = 2
@@ -178,6 +240,25 @@ _HTTP_TOO_MANY_REQUESTS = 429
 # not pass by waiting and are never retried.
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 529})
 _RETRYABLE_ERROR_TYPES = frozenset({"provider.rate-limit"})
+# Not a provider error, but the same cure: the summariser's next attempt
+# usually fits OpenCode's template.
+_RETRYABLE_TURN_ERRORS = frozenset({"compaction.failed"})
+# Errors that waiting will not cure but another provider may: a used-up quota
+# or a model the provider cannot route. These switch to a fallback at once,
+# to a model from another provider.
+_SWITCH_TYPE_MARKERS = ("go-limit", "quota", "no-route", "billing", "credit")
+_SWITCH_TEXT_MARKERS = (
+    "insufficient_quota",
+    "exceeded your current quota",
+    "usage limit",
+    "weekly limit",
+    "monthly limit",
+    "endpoint is unavailable",
+)
+# Model switches one run may make in all, across failures.
+MAX_FALLBACKS_PER_RUN = 2
+# Models one run's own fallback chain may name.
+_MAX_RUN_FALLBACKS = 8
 _RETRYABLE_MESSAGES = ("failed to execute statement",)
 # Error types and wording that mean "this will not clear by itself".
 _NON_RETRYABLE_TYPE_MARKERS = (
@@ -213,6 +294,17 @@ _RETRY_MAX_DELAY_S = 300.0
 _RETRY_TOTAL_WAIT_S = 600.0
 _RETRY_JITTER_S = (0.2, 1.5)
 _MAX_RETRY_HISTORY = 12
+# A provider stream can stop sending without closing, leaving the turn busy
+# for ever; interrupting and resending resumes it. Only this many times per
+# run, after this many quiet minutes by default (0 turns it off).
+_STALL_RECOVERY_LIMIT = 2
+DEFAULT_STALL_MINUTES = 15
+MAX_STALL_MINUTES = 240
+_STALL_PROMPT = (
+    "Your previous response stopped partway through, most likely a dropped "
+    "connection to the model provider; nothing was rolled back. Continue the "
+    "task from where you left off."
+)
 _RETRY_CONTINUATION_PROMPT = (
     "Your previous request stopped on a temporary provider error; nothing was "
     "rolled back. Continue from where you stopped."
@@ -331,6 +423,20 @@ class _TurnError:
         )
 
     @property
+    def switchable(self) -> bool:
+        """Whether another provider's model may succeed where waiting will not."""
+        kind = (self.error_type or "").casefold()
+        if any(marker in kind for marker in _SWITCH_TYPE_MARKERS):
+            return True
+        body = _as_dict(self.error.get("response")).get("body")
+        text = " ".join(
+            value.casefold()
+            for value in (self.error.get("message"), body)
+            if isinstance(value, str)
+        )
+        return any(marker in text for marker in _SWITCH_TEXT_MARKERS)
+
+    @property
     def transient(self) -> bool:
         """Whether waiting and trying again can plausibly succeed."""
         kind = (self.error_type or "").casefold()
@@ -346,6 +452,7 @@ class _TurnError:
             return False
         return (
             self.error_type in _RETRYABLE_ERROR_TYPES
+            or self.error_type in _RETRYABLE_TURN_ERRORS
             or self.status in _RETRYABLE_STATUSES
             or any(marker in text for marker in _RETRYABLE_MESSAGES)
         )
@@ -564,18 +671,54 @@ def _unconfirmed_prompt_warning(reason: str) -> str:
     )
 
 
-def _backend_environment() -> dict[str, str]:
+def _backend_environment(
+    config: dict[str, Any] | None = None,
+) -> tuple[dict[str, str], bool]:
     """Return this process's environment without the MCP's own settings.
 
     Agents run inside ``opencode serve`` and inherit its environment. They
     have no use for this service's state database, allowlist or limits, and
-    must not learn where the run database lives.
+    must not learn where the run database lives. ``config`` is merged into
+    ``OPENCODE_CONFIG_CONTENT``, which OpenCode layers over the user's own
+    configuration for this server only. The flag says whether ``config`` was
+    applied: an existing value that is not a JSON object is left alone.
     """
-    return {
+    environment = {
         name: value
         for name, value in os.environ.items()
         if not name.startswith("OPENCODE_SUBAGENTS_")
     }
+    if not config:
+        return environment, True
+    existing: object = {}
+    raw = environment.get("OPENCODE_CONFIG_CONTENT", "")
+    if raw.strip():
+        try:
+            existing = json.loads(raw)
+        except ValueError:
+            existing = None
+    if not isinstance(existing, dict):
+        logging.getLogger(__name__).warning(
+            "OPENCODE_CONFIG_CONTENT is not a JSON object; leaving it as it is"
+        )
+        return environment, False
+    merged = _deep_merge(cast("dict[str, Any]", existing), config)
+    environment["OPENCODE_CONFIG_CONTENT"] = json.dumps(merged)
+    return environment, True
+
+
+def _deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """Merge ``extra`` into a copy of ``base``; nested objects merge too."""
+    merged = dict(base)
+    for key, value in extra.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge(
+                cast("dict[str, Any]", current), cast("dict[str, Any]", value)
+            )
+        else:
+            merged[key] = value
+    return merged
 
 
 def _finite_number(value: object) -> TypeGuard[int | float]:
@@ -913,6 +1056,213 @@ def _saved_usage_sessions(payload: dict[str, Any]) -> dict[str, list[Any]]:
     return readings
 
 
+def _model_ref(raw: object) -> str | None:
+    """Render OpenCode's ``{providerID, id, variant}`` as ``provider/id#variant``."""
+    entry = _as_dict(raw)
+    provider, model_id = entry.get("providerID"), entry.get("id")
+    if not isinstance(provider, str) or not isinstance(model_id, str):
+        return None
+    variant = entry.get("variant")
+    base = f"{provider}/{model_id}"
+    if isinstance(variant, str) and variant and variant != "default":
+        return f"{base}#{variant}"
+    return base
+
+
+def _compacting(messages: list[dict[str, Any]]) -> bool:
+    """Whether one of the newest messages is a compaction still in progress."""
+    return any(
+        item.get("type") == "compaction"
+        and item.get("status") not in {"completed", "failed"}
+        for item in messages[-3:]
+    )
+
+
+def _progress_signature(messages: list[dict[str, Any]]) -> tuple[object, ...]:
+    """Summarise the newest message so any growth, reasoning included, shows."""
+    if not messages:
+        return ()
+    newest = messages[-1]
+    parts = _as_list(newest.get("content"))
+    size = 0
+    for raw_part in parts:
+        text = _as_dict(raw_part).get("text")
+        if isinstance(text, str):
+            size += len(text)
+    return (len(messages), newest.get("id"), newest.get("type"), len(parts), size)
+
+
+def _quiet_seconds(run: RunState) -> float:
+    """Seconds since the run last recorded activity or showed progress."""
+    last = run.activity[-1].get("at") if run.activity else run.created_at
+    recorded = float(last) if _finite_number(last) else run.created_at
+    return time.time() - max(recorded, run.last_progress_at)
+
+
+def _latest_tool_running(tool_states: dict[str, str]) -> bool:
+    """Whether a tool of the newest assistant message is still executing."""
+    if not tool_states:
+        return False
+    newest = max(key.partition(":")[0] for key in tool_states)
+    return any(
+        state == "running"
+        for key, state in tool_states.items()
+        if key.partition(":")[0] == newest
+    )
+
+
+def _run_flags(run: RunState) -> list[str]:
+    """Problems worth a caller's attention that the run's status does not show."""
+    flags: list[str] = []
+    if run.stalled and run.phase in _LIVE_PHASES:
+        flags.append("stalled")
+    if run.compaction_loop:
+        flags.append("compaction_loop")
+    if run.reply_flag is not None and run.phase == "completed":
+        flags.append(run.reply_flag)
+    return flags
+
+
+def _final_reply(messages: list[dict[str, Any]]) -> str | None:
+    """The text of the last assistant message after the latest user message.
+
+    Earlier assistant messages in the turn are narration between tool calls;
+    the last one is the answer, so narration before an empty last message does
+    not count. ``""`` when the turn ended without text, None when no turn has
+    ended.
+    """
+    last_user = max(
+        (index for index, item in enumerate(messages) if item.get("type") == "user"),
+        default=-1,
+    )
+    tail = messages[last_user + 1 :]
+    if not any(item.get("type") == "idle" for item in tail):
+        return None
+    reply = ""
+    for item in tail:
+        if item.get("type") != "assistant":
+            continue
+        parts: list[str] = []
+        for raw_part in _as_list(item.get("content")):
+            part = _as_dict(raw_part)
+            text = part.get("text")
+            if part.get("type") == "text" and isinstance(text, str):
+                parts.append(text)
+        reply = "".join(parts)
+    return reply
+
+
+def _heading_text(line: str) -> str | None:
+    """The lower-cased words of a heading-like line, or None.
+
+    Accepts ``## Objective``, ``**What I did:**``, ``__Next move__`` and bare
+    ``What remains:``. String stripping and one linear pattern keep this cheap
+    on any input.
+    """
+    text = line.strip()
+    if len(text) > _MAX_HEADING_CHARS:
+        return None
+    text = text.lstrip("#").strip()
+    for _ in range(2):
+        text = text.strip("*_").strip().rstrip(":").strip()
+    text = " ".join(text.split())
+    if not 3 <= len(text) <= 40 or not _HEADING_WORDS.fullmatch(text):  # noqa: PLR2004
+        return None
+    return text.lower()
+
+
+def _reply_flag(reply: str | None, *, compacted: bool) -> str | None:
+    """Classify a finished turn's reply: empty, a hand-over note, or fine.
+
+    Hand-over notes followed compactions; without one, the same headings are
+    more likely an ordinary report, so they are not flagged.
+    """
+    if reply is None:
+        return None
+    if not reply.strip():
+        return "empty_reply"
+    if not compacted:
+        return None
+    headings: set[str] = set()
+    for line in reply.splitlines():
+        heading = _heading_text(line)
+        if heading is not None:
+            headings.add(heading)
+    template = sum(heading in headings for heading in _TEMPLATE_HEADINGS)
+    handoff = sum(heading in headings for heading in _HANDOFF_HEADINGS)
+    if template >= 3 or handoff >= 2:  # noqa: PLR2004 - documented thresholds
+        return "handoff_reply"
+    return None
+
+
+def _saved_flag(value: object) -> str | None:
+    return value if isinstance(value, str) and value in REPLY_FLAGS else None
+
+
+def _saved_steps(value: object) -> list[int]:
+    items = cast("list[object]", value) if isinstance(value, list) else []
+    return [item for item in items if type(item) is int and item >= 0][-8:]
+
+
+def _saved_ids(value: object) -> set[str]:
+    """Saved identifiers, ignoring anything that is not a short string."""
+    items = cast("list[object]", value) if isinstance(value, list) else []
+    return {
+        item
+        for item in items[-_MAX_COMPACTION_IDS:]
+        if isinstance(item, str) and len(item) <= _MAX_ID_CHARS
+    }
+
+
+def _certainly_not_applied(exc: ValueError | httpx.HTTPError) -> bool:
+    """Whether a failed request to OpenCode provably changed nothing there.
+
+    True for a local refusal, a connection never made and a 4xx answer; a
+    timeout or a 5xx leaves it open.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.is_client_error
+    return isinstance(
+        exc,
+        ValueError | httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout,
+    )
+
+
+def _saved_models(value: object) -> tuple[str, ...] | None:
+    """A saved per-run fallback chain.
+
+    None (follow the service) when there is none; a damaged one becomes no
+    fallback at all, the cautious reading of a run that had its own chain.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        return ()
+    models: list[str] = []
+    for item in cast("list[object]", value):
+        if not isinstance(item, str):
+            return ()
+        try:
+            models.append(validate_model(item))
+        except ValueError:
+            return ()
+    return tuple(models)
+
+
+def _message_created_ms(message: dict[str, Any]) -> float | None:
+    created = _as_dict(message.get("time")).get("created")
+    return float(created) if _finite_number(created) else None
+
+
+def _saved_time(value: object) -> float:
+    return float(value) if _finite_number(value) and value > 0 else 0.0
+
+
+def _saved_count(value: object) -> int:
+    """A saved non-negative count, or 0 when malformed."""
+    return value if type(value) is int and value >= 0 else 0
+
+
 def _saved_retry_state(payload: dict[str, Any]) -> dict[str, Any]:
     """Read the retry fields of a saved run, ignoring malformed values."""
     due = payload.get("retry_due_at")
@@ -1038,8 +1388,41 @@ class RunState:
     # The failed turn (its idle message) the series of retries answers.
     retry_failure_id: str | None = None
     retry_fallback_used: bool = False
+    # The run's own fallback chain; None follows the service's.
+    fallback_models: tuple[str, ...] | None = None
+    # Fallback switches made so far, never reset (MAX_FALLBACKS_PER_RUN).
+    fallbacks_used: int = 0
+    # Models that failed in this run (without variant) and, as "provider/",
+    # providers whose quota or route failed. Fallbacks never return to them.
+    fallback_ruled_out: set[str] = field(default_factory=set[str])
     retry_history: list[str] = field(default_factory=list)
     retry_sending: bool = False
+    # Completed compactions of the root session seen so far.
+    compactions: int = 0
+    # Compaction messages already counted: one is seen while it runs and
+    # again once finished, and after a restart.
+    compaction_ids: set[str] = field(default_factory=set[str], repr=False)
+    # Creation time (ms) of the newest compaction counted: older ones whose ID
+    # has dropped out of compaction_ids are not counted again after a restart.
+    compaction_counted_until: float = 0.0
+    # Assistant messages seen, and the step count at recent compactions.
+    assistant_steps: int = 0
+    compaction_steps: list[int] = field(default_factory=list[int])
+    compaction_loop: bool = False
+    # A problem with the latest finished reply: see REPLY_FLAGS.
+    reply_flag: str | None = None
+    # Automatic interrupt-and-resend recoveries of a frozen stream.
+    stall_recoveries: int = 0
+    stall_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    # Not persisted: quiet past the threshold with recoveries used up.
+    stalled: bool = field(default=False, repr=False)
+    # Not persisted: the newest message's shape at the last poll, and when it
+    # last changed. Reasoning counts as progress, though it is not output.
+    progress_signature: tuple[object, ...] = field(default=(), repr=False)
+    last_progress_at: float = field(default_factory=time.time, repr=False)
+    # Not persisted: a run saved before compactions were tracked. Its next
+    # read only records the compactions it already had, without judging them.
+    compaction_baseline: bool = field(default=False, repr=False)
     retry_task: asyncio.Task[None] | None = field(default=None, repr=False)
     # Not persisted: monitor polls a newly completed run still owes, and
     # finished-turn polls that could not read the messages.
@@ -1109,6 +1492,16 @@ class OpenCodeController:
         # operator (set_run_limit) replaces it until changed again.
         self.default_run_limit = max_concurrent_runs
         self.max_concurrent_runs = max_concurrent_runs
+        self.compaction_model = COMPACTION_SESSION
+        self.stall_minutes = DEFAULT_STALL_MINUTES
+        # The setting the running OpenCode server was started with.
+        self._backend_compaction_model: str | None = None
+        # Set when a compaction was written by another model than expected.
+        self.compaction_mismatch: str | None = None
+        # When the running backend started; earlier compactions predate it.
+        self._backend_started_at = 0.0
+        self._backend_config_note: str | None = None
+        self._settings_lock = asyncio.Lock()
         self._store = RunStore(state_path) if state_path else None
         self._load_service_settings()
         self._usage = UsageLedger(self._store)
@@ -1196,7 +1589,22 @@ class OpenCodeController:
                 "retry_waited_s": run.retry_waited_s,
                 "retry_failure_id": run.retry_failure_id,
                 "retry_fallback_used": run.retry_fallback_used,
+                "fallback_models": (
+                    list(run.fallback_models)
+                    if run.fallback_models is not None
+                    else None
+                ),
+                "fallbacks_used": run.fallbacks_used,
+                "fallback_ruled_out": sorted(run.fallback_ruled_out),
                 "retry_history": run.retry_history,
+                "compactions": run.compactions,
+                "compaction_ids": sorted(run.compaction_ids)[-_MAX_COMPACTION_IDS:],
+                "compaction_counted_until": run.compaction_counted_until,
+                "assistant_steps": run.assistant_steps,
+                "compaction_steps": run.compaction_steps,
+                "compaction_loop": run.compaction_loop,
+                "reply_flag": run.reply_flag,
+                "stall_recoveries": run.stall_recoveries,
                 "usage_sessions": run.usage_sessions,
                 "pending_permissions": {
                     pid: {
@@ -1341,6 +1749,20 @@ class OpenCodeController:
                     ),
                     last_output_message_id=payload.get("last_output_message_id"),
                     **_saved_retry_state(payload),
+                    compactions=_saved_count(payload.get("compactions")),
+                    compaction_ids=_saved_ids(payload.get("compaction_ids")),
+                    compaction_baseline="compaction_ids" not in payload,
+                    compaction_counted_until=_saved_time(
+                        payload.get("compaction_counted_until")
+                    ),
+                    assistant_steps=_saved_count(payload.get("assistant_steps")),
+                    compaction_steps=_saved_steps(payload.get("compaction_steps")),
+                    compaction_loop=payload.get("compaction_loop") is True,
+                    reply_flag=_saved_flag(payload.get("reply_flag")),
+                    stall_recoveries=_saved_count(payload.get("stall_recoveries")),
+                    fallback_models=_saved_models(payload.get("fallback_models")),
+                    fallbacks_used=_saved_count(payload.get("fallbacks_used")),
+                    fallback_ruled_out=_saved_ids(payload.get("fallback_ruled_out")),
                     usage_sessions=_saved_usage_sessions(payload),
                     pending_permissions={
                         key: cast("dict[str, Any]", value)
@@ -2026,6 +2448,8 @@ class OpenCodeController:
             last_activity_at=last_activity_at,
             output_chars=run.output_base + len(run.result),
             retry_due_at=run.retry_due_at,
+            flags=_run_flags(run),
+            compactions=run.compactions,
             usage=run_sums(
                 [
                     (tuple(int(v) for v in reading[1:6]), float(reading[6]))
@@ -2174,6 +2598,10 @@ class OpenCodeController:
 
             port = _free_port()
             self._base_url = f"http://127.0.0.1:{port}"
+            compaction, compaction_note = self._backend_compaction()
+            environment, applied = _backend_environment(
+                self._backend_config(compaction)
+            )
             self._process = await asyncio.create_subprocess_exec(
                 self.binary,
                 "serve",
@@ -2184,12 +2612,22 @@ class OpenCodeController:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=_backend_environment(),
+                env=environment,
                 # Its own process group, so stopping it also stops the shells
                 # and tools its agents started.
                 start_new_session=True,
             )
             process = self._process
+            self._backend_started_at = time.time()
+            self._backend_compaction_model = compaction
+            self._backend_config_note = compaction_note
+            if not applied:
+                # The override could not be merged into the operator's value.
+                self._backend_compaction_model = COMPACTION_OPENCODE
+                self._backend_config_note = (
+                    "OPENCODE_CONFIG_CONTENT in the service's environment is not a "
+                    "JSON object, so the compaction setting could not be applied"
+                )
             assert process.stdout is not None
             password: str | None = None
             deadline = time.monotonic() + self.startup_timeout_s
@@ -2364,15 +2802,99 @@ class OpenCodeController:
         limit = saved.get("max_concurrent_runs")
         if type(limit) is int and 1 <= limit <= MAX_RUN_LIMIT:
             self.max_concurrent_runs = limit
+        stall = saved.get("stall_minutes")
+        if type(stall) is int and 0 <= stall <= MAX_STALL_MINUTES:
+            self.stall_minutes = stall
+        compaction = saved.get("compaction_model")
+        if isinstance(compaction, str) and self._usable_compaction_model(compaction):
+            self.compaction_model = compaction
+
+    def _usable_compaction_model(self, value: str) -> bool:
+        if value in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
+            return True
+        try:
+            validate_model(value)
+        except ValueError:
+            return False
+        return True
+
+    def _backend_compaction(self) -> tuple[str, str | None]:
+        """The compaction setting a new backend gets, and why it differs.
+
+        A saved model is checked against the model policy now, not only when
+        it was saved: one the policy no longer allows is not handed history.
+        The check needs no catalogue, which is not available before OpenCode
+        starts; a name OpenCode does not know is never used for compaction.
+        """
+        setting = self.compaction_model
+        if setting in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
+            return setting, None
+        if self.model_policy.could_permit(setting):
+            return setting, None
+        return COMPACTION_SESSION, (
+            f"the saved compaction model {setting} is not allowed by the current "
+            "model policy, so runs compact with their own model"
+        )
+
+    @staticmethod
+    def _backend_config(setting: str) -> dict[str, Any] | None:
+        """Configuration this service layers over the user's for its server."""
+        if setting == COMPACTION_OPENCODE:
+            return None
+        model = _SESSION_MODEL_SENTINEL if setting == COMPACTION_SESSION else setting
+        return {"agents": {"compaction": {"model": model}}}
+
+    async def _save_service_settings(self, **changes: object) -> None:
+        if self._store is None:
+            return
+        store = self._store
+
+        def write() -> None:
+            try:
+                current = store.get_setting(_SERVICE_SETTINGS_KEY) or {}
+            except (TypeError, ValueError):
+                # Not JSON, or not an object: as at startup, start afresh so a
+                # save repairs it.
+                current = {}
+            store.set_setting(_SERVICE_SETTINGS_KEY, {**current, **changes})
+
+        # Read-modify-write: two saves at once must not lose each other's key.
+        async with self._settings_lock:
+            await asyncio.to_thread(write)
 
     def service_settings(self) -> dict[str, Any]:
         """Describe the operator-adjustable service settings."""
-        return {
+        settings: dict[str, Any] = {
             "max_concurrent_runs": self.max_concurrent_runs,
             "configured_max_concurrent_runs": self.default_run_limit,
             "max_run_limit": MAX_RUN_LIMIT,
             "occupied": sum(r.phase in _OCCUPYING_PHASES for r in self._runs.values()),
+            "compaction_model": self.compaction_model,
+            "stall_minutes": self.stall_minutes,
         }
+        running = self._backend_compaction_model
+        warning = self.compaction_mismatch
+        if (
+            running is not None
+            and running not in {COMPACTION_SESSION, COMPACTION_OPENCODE}
+            and not self.model_policy.could_permit(running)
+        ):
+            warning = (
+                f"the running OpenCode compacts with {running}, which the model "
+                "policy no longer allows; restart the service to stop it"
+            )
+        # Why the running backend differs from the setting, when it does.
+        if self._backend_config_note is not None:
+            warning = self._backend_config_note
+        if warning is not None:
+            settings["compaction_warning"] = warning
+        if running is not None and running != self.compaction_model:
+            settings["compaction_model_in_use"] = running
+            if self._backend_config_note is None:
+                settings["compaction_model_note"] = (
+                    "takes effect when OpenCode next starts (service restart)"
+                )
+        return settings
 
     async def set_run_limit(self, value: object) -> dict[str, Any]:
         """Change how many runs may be active at once, and keep it across restarts.
@@ -2386,19 +2908,64 @@ class OpenCodeController:
                 "error": f"max_concurrent_runs must be a whole number from 1 to "
                 f"{MAX_RUN_LIMIT}",
             }
-        if self._store is not None:
-            payload = {"max_concurrent_runs": value}
-            try:
-                await asyncio.to_thread(
-                    self._store.set_setting, _SERVICE_SETTINGS_KEY, payload
-                )
-            except (OSError, sqlite3.Error) as exc:
-                return {"ok": False, "error": f"could not save the limit: {exc}"}
+        try:
+            await self._save_service_settings(max_concurrent_runs=value)
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"could not save the limit: {exc}"}
         changed = value != self.max_concurrent_runs
         self.max_concurrent_runs = value
         if changed:
             self._publish_state_change()
         return {"ok": True, "changed": changed, **self.service_settings()}
+
+    async def set_compaction_model(self, value: object) -> dict[str, Any]:
+        """Choose which model writes compaction summaries for this service's runs.
+
+        ``session`` gives every run its own model, which always fits its own
+        history; ``opencode`` leaves OpenCode's configuration alone; a model
+        ID makes that model write every summary. Applies from OpenCode's next
+        start.
+        """
+        if not isinstance(value, str) or not value.strip():
+            return {"ok": False, "error": "compaction_model must be a string"}
+        choice = value.strip()
+        if choice not in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
+            try:
+                choice = validate_model(choice)
+                self.model_policy.select(choice, catalogue=await self._try_catalogue())
+            except ValueError as exc:
+                return {"ok": False, "error": f"compaction_model: {exc}"}
+        try:
+            await self._save_service_settings(compaction_model=choice)
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"could not save the setting: {exc}"}
+        changed = choice != self.compaction_model
+        self.compaction_model = choice
+        if changed:
+            self._publish_state_change()
+        return {"ok": True, "changed": changed, **self.service_settings()}
+
+    async def set_stall_minutes(self, value: object) -> dict[str, Any]:
+        """Set how long a busy run may stay silent before it is resumed (0: never)."""
+        if type(value) is not int or not 0 <= value <= MAX_STALL_MINUTES:
+            return {
+                "ok": False,
+                "error": f"stall_minutes must be a whole number from 0 to "
+                f"{MAX_STALL_MINUTES}",
+            }
+        try:
+            await self._save_service_settings(stall_minutes=value)
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"could not save the setting: {exc}"}
+        changed = value != self.stall_minutes
+        self.stall_minutes = value
+        return {"ok": True, "changed": changed, **self.service_settings()}
+
+    async def _try_catalogue(self) -> dict[str, frozenset[str]] | None:
+        try:
+            return await self.model_catalogue()
+        except (httpx.HTTPError, RuntimeError, OSError, ValueError):
+            return None
 
     async def _reserve_capacity(self) -> None:
         """Reserve one launch slot after a bounded, rotating stale-run check."""
@@ -2471,8 +3038,11 @@ class OpenCodeController:
         *,
         until: WaitUntil = "activity",
         subagents: SubagentSetting = "inherit",
+        fallback_models: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         effective_model = await self.select_model(model)
+        if fallback_models is not None:
+            fallback_models = await self.check_fallback_models(fallback_models)
         started_at = asyncio.get_running_loop().time()
         await self._reserve_capacity()
         try:
@@ -2527,6 +3097,7 @@ class OpenCodeController:
                 profile_use=profile_use,
                 managed_profile=profile_use is not None,
                 subagents=subagents,
+                fallback_models=fallback_models,
             )
             self._runs[run_id] = run
             self._session_to_run[session_id] = run_id
@@ -3284,6 +3855,8 @@ class OpenCodeController:
                 ):
                     fresh_idle_for_dispatch = True
                 if message_type == "assistant":
+                    if is_new:
+                        run.assistant_steps += 1
                     for tool_event in _tool_events_from_message(message):
                         call_id = tool_event.get("call_id")
                         if not isinstance(call_id, str):
@@ -3347,6 +3920,30 @@ class OpenCodeController:
                 elif message_type == "idle" and is_new:
                     self._record(run, "turn.idle", {"outcome": message.get("outcome")})
                     changed = True
+                elif (
+                    message_type == "compaction"
+                    and message.get("status") in {"completed", "failed"}
+                    and message_id not in run.compaction_ids
+                ):
+                    run.compaction_ids.add(message_id)
+                    created = _message_created_ms(message)
+                    # One counted before a restart, its ID since dropped.
+                    # Strictly older: the newest counted ID is always among the
+                    # saved ones (IDs sort by time), so equal times are told
+                    # apart by ID.
+                    counted = (
+                        created is not None and created < run.compaction_counted_until
+                    )
+                    if not counted:
+                        if created is not None:
+                            run.compaction_counted_until = created
+                        if not run.compaction_baseline:
+                            self._observe_compaction(run, message)
+                        elif message.get("status") == "completed":
+                            run.compactions += 1
+                    changed = True
+            if messages_ok:
+                run.compaction_baseline = False
 
             if messages and len(run.seen_message_ids) > _MAX_SEEN_MESSAGES:
                 recent_ids: set[str] = set()
@@ -3451,7 +4048,30 @@ class OpenCodeController:
                 next_phase = "running"
 
             if messages_ok:
+                signature = _progress_signature(messages)
+                if signature != run.progress_signature:
+                    run.progress_signature = signature
+                    run.last_progress_at = time.time()
+            if next_phase == "running":
+                # A failed read says nothing about progress; skip this poll.
+                if messages_ok and self._check_stall(
+                    run, active=is_active and not _compacting(messages)
+                ):
+                    changed = True
+            elif run.stalled:
+                run.stalled = False
+                changed = True
+            if messages_ok:
                 run.unread_completions = 0
+                if next_phase == "completed":
+                    flag = _reply_flag(
+                        _final_reply(messages), compacted=run.compactions > 0
+                    )
+                    if flag != run.reply_flag:
+                        run.reply_flag = flag
+                        if flag is not None:
+                            self._record(run, "reply.flagged", {"flag": flag})
+                        changed = True
             if next_phase != run.phase:
                 if next_phase == "completed":
                     run.settle_polls = _COMPLETION_SETTLE_POLLS
@@ -3482,6 +4102,171 @@ class OpenCodeController:
                 self._notify(run)
 
     # -- recovery from transient provider errors --------------------------
+
+    def _check_stall(self, run: RunState, *, active: bool) -> bool:
+        """Resume a busy turn whose provider stream went quiet; True if changed.
+
+        Called under the run's control lock. A tool still executing, working
+        subagents or background jobs, and pending questions are not stalls.
+        """
+        was = run.stalled
+        quiet = _quiet_seconds(run)
+        if not active or self._stall_excluded(run) or quiet < self.stall_minutes * 60:
+            run.stalled = False
+            return was
+        if run.stalled or (run.stall_task is not None and not run.stall_task.done()):
+            return False
+        if run.stall_recoveries >= _STALL_RECOVERY_LIMIT:
+            # Recoveries are used up: flag the run once a look at its
+            # background jobs shows nothing it owns is still working.
+            run.stall_task = asyncio.create_task(
+                self._recover_stall(run, run.progress_signature, flag_only=True),
+                name=f"subagents-stall-{run.run_id}",
+            )
+            return False
+        run.stall_recoveries += 1
+        self._record(
+            run,
+            "stall.recovering",
+            {"quiet_s": round(quiet), "attempt": run.stall_recoveries},
+        )
+        run.stall_task = asyncio.create_task(
+            self._recover_stall(run, run.progress_signature),
+            name=f"subagents-stall-{run.run_id}",
+        )
+        return True
+
+    def _stall_excluded(self, run: RunState) -> bool:
+        """Whether recovery is off or something else explains a quiet run."""
+        return bool(
+            self.stall_minutes <= 0
+            or run.cancel_requested
+            or run.retry_due_at is not None
+            or run.pending_permissions
+            or run.pending_inputs
+            or run.background_jobs_pending
+            or any(info["status"] == "running" for info in run.child_info.values())
+            or _latest_tool_running(run.tool_states)
+        )
+
+    async def _recover_stall(
+        self, run: RunState, signature: tuple[object, ...], *, flag_only: bool = False
+    ) -> None:
+        """Interrupt the frozen turn and ask the agent to carry on.
+
+        With ``flag_only`` (recoveries used up) the run is flagged ``stalled``
+        instead. An interrupt that went out counts against the run's two
+        recoveries even when the continuation after it failed or its fate is
+        unknown; only a resend that was refused before anything was sent is
+        refunded. The state is checked under the lock, then the lock is
+        released for the send; an operator action in that short gap (turning
+        recovery off, say) can still meet one resend, as a user's interrupt
+        sent at the same moment would.
+        """
+        # An active poll does not list background jobs; look now. Unknown is
+        # treated as busy.
+        jobs = await self._owned_background_jobs(run)
+        async with run.control_lock:
+            # A poll may have found work or progress during the lookup. The
+            # quiet period is checked only for the flag: announcing a resend
+            # is itself recorded as activity.
+            if (
+                self._stall_excluded(run)
+                or run.phase != "running"
+                or run.progress_signature != signature
+                or run.inflight_controls
+                or jobs is None
+                or jobs
+                or (flag_only and _quiet_seconds(run) < self.stall_minutes * 60)
+            ):
+                # The run moved on, or someone else acted, since the check.
+                # Recorded as activity, so the quiet period starts again.
+                if flag_only:
+                    self._record(run, "stall.flag_deferred", {})
+                else:
+                    run.stall_recoveries = max(0, run.stall_recoveries - 1)
+                    self._record(run, "stall.recovery_skipped", {})
+                self._notify(run)
+                return
+            if flag_only:
+                # Not recorded as activity, which would end the quiet period.
+                run.stalled = True
+                self._notify(run)
+                return
+        refused = False
+        try:
+            result = await self._message_serial(run.run_id, _STALL_PROMPT, "interrupt")
+            refused = result.get("ok") is not True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - recovery must not crash the poll
+            # The interrupt, or even the prompt, may have reached OpenCode.
+            result = {"ok": False, "error": _describe_error(exc)}
+        async with run.control_lock:
+            if result.get("ok") is True:
+                self._record(run, "stall.resumed", {"attempt": run.stall_recoveries})
+            else:
+                if refused:
+                    run.stall_recoveries = max(0, run.stall_recoveries - 1)
+                self._record(
+                    run,
+                    "stall.recovery_failed",
+                    {"error": str(result.get("error")), "refunded": refused},
+                )
+            self._notify(run)
+
+    def _observe_compaction(self, run: RunState, message: dict[str, Any]) -> None:
+        """Count a finished compaction and check who wrote its summary."""
+        status = str(message.get("status"))
+        written_by = _model_ref(message.get("model"))
+        if status == "completed":
+            run.compactions += 1
+            run.compaction_steps = [*run.compaction_steps, run.assistant_steps][-8:]
+            recent = run.compaction_steps[-_COMPACTION_LOOP_COUNT:]
+            if (
+                not run.compaction_loop
+                and len(recent) == _COMPACTION_LOOP_COUNT
+                and recent[-1] - recent[0] <= _COMPACTION_LOOP_STEPS
+            ):
+                run.compaction_loop = True
+                self._record(
+                    run,
+                    "compaction.loop",
+                    {
+                        "compactions": run.compactions,
+                        "within_steps": recent[-1] - recent[0],
+                    },
+                )
+        self._record(
+            run,
+            "compaction",
+            {
+                "status": status,
+                "reason": message.get("reason"),
+                "model": written_by,
+                "count": run.compactions,
+            },
+        )
+        expected = self._effective_model(run).partition("#")[0]
+        created = _as_dict(message.get("time")).get("created")
+        if (
+            self._backend_compaction_model != COMPACTION_SESSION
+            or written_by is None
+            or not _finite_number(created)
+            or float(created) / 1000 < self._backend_started_at
+        ):
+            return
+        if written_by.partition("#")[0] == expected:
+            self.compaction_mismatch = None
+        else:
+            # OpenCode did not fall back to the session's model as expected.
+            self.compaction_mismatch = (
+                f"run {run.run_id} was compacted by {written_by}, not its own "
+                f"model {expected}"
+            )
+            logging.getLogger(__name__).warning(
+                "Compaction model override ineffective: %s", self.compaction_mismatch
+            )
 
     @staticmethod
     def _retry_signature(run: RunState) -> tuple[object, ...]:
@@ -3529,6 +4314,13 @@ class OpenCodeController:
         elif failure.message_id == run.retry_failure_id:
             return False  # already answered; the run ends as failed
         run.retry_failure_id = failure.message_id
+        # A quota or routing failure is not waited out, even when its HTTP
+        # status (503, say) would otherwise be retried, if a model from
+        # another provider can take over.
+        if failure.switchable and self._fallback_candidates(run, failure):
+            return self._plan_fallback(
+                run, failure, "waiting will not help", time.time()
+            )
         if not failure.transient:
             if run.retry_history:
                 run.retry_history.append(f"not retried further ({failure.label})")
@@ -3564,38 +4356,88 @@ class OpenCodeController:
                 exhausted = f"over {_RETRY_TOTAL_WAIT_S:.0f} s of waiting"
         if exhausted is not None:
             run.retry_history.append(f"retries exhausted ({exhausted})")
-            if run.retry_fallback_used or not any(
-                item != self._effective_model(run)
-                for item in self.model_policy.fallbacks
-            ):
+            if run.retry_fallback_used or not self._fallback_candidates(run, failure):
                 return False
-            run.retry_kind = "fallback"
-            run.retry_reason = f"{failure.label}; {exhausted}"
-            run.retry_due_at = now
-            self._record(
-                run,
-                "turn.fallback_planned",
-                {"model": self._effective_model(run), "reason": run.retry_reason},
-            )
-        else:
-            run.retry_attempts = attempt
-            run.retry_waited_s += delay
-            run.retry_kind = "retry"
-            run.retry_reason = failure.label
-            run.retry_due_at = due
-            run.retry_history.append(
-                f"retry {attempt} after {delay:.0f} s ({failure.label})"
-            )
-            self._record(
-                run,
-                "turn.retry",
-                {
-                    "attempt": attempt,
-                    "delay_s": round(delay, 1),
-                    "retry_at": round(due, 3),
-                    "reason": failure.label,
-                },
-            )
+            return self._plan_fallback(run, failure, exhausted, now)
+        run.retry_attempts = attempt
+        run.retry_waited_s += delay
+        run.retry_kind = "retry"
+        run.retry_reason = failure.label
+        run.retry_due_at = due
+        run.retry_history.append(
+            f"retry {attempt} after {delay:.0f} s ({failure.label})"
+        )
+        self._record(
+            run,
+            "turn.retry",
+            {
+                "attempt": attempt,
+                "delay_s": round(delay, 1),
+                "retry_at": round(due, 3),
+                "reason": failure.label,
+            },
+        )
+        del run.retry_history[:-_MAX_RETRY_HISTORY]
+        self._ensure_retry_task(run)
+        return True
+
+    async def check_fallback_models(self, models: tuple[str, ...]) -> tuple[str, ...]:
+        """Validate a run's own fallback chain; raise ``ValueError`` if unusable."""
+        if len(models) > _MAX_RUN_FALLBACKS:
+            message = f"at most {_MAX_RUN_FALLBACKS} fallback models"
+            raise ValueError(message)
+        checked: list[str] = []
+        for item in models:
+            model = await self.select_model(item)
+            if model not in checked:
+                checked.append(model)
+        return tuple(checked)
+
+    def _fallback_chain(self, run: RunState) -> tuple[str, ...]:
+        return (
+            run.fallback_models
+            if run.fallback_models is not None
+            else self.model_policy.fallbacks
+        )
+
+    def _fallback_candidates(self, run: RunState, failure: _TurnError) -> list[str]:
+        """Models this run may still switch to after ``failure``, in order.
+
+        Leaves out what has failed in this run, now or before an earlier
+        switch, so a chain that lists the starting model does not go back to it.
+        """
+        if run.fallbacks_used >= MAX_FALLBACKS_PER_RUN:
+            return []
+        ruled_out = run.fallback_ruled_out | self._ruled_out_by(run, failure)
+        return [
+            item
+            for item in self._fallback_chain(run)
+            if item.partition("#")[0] not in ruled_out
+            and f"{item.partition('/')[0]}/" not in ruled_out
+        ]
+
+    def _ruled_out_by(self, run: RunState, failure: _TurnError) -> set[str]:
+        """What ``failure`` of the run's current model rules out as a fallback.
+
+        The model in any variant and, after a quota or routing failure, its
+        whole provider, which shares the quota or the route.
+        """
+        model = self._effective_model(run).partition("#")[0]
+        if failure.switchable:
+            return {model, f"{model.partition('/')[0]}/"}
+        return {model}
+
+    def _plan_fallback(
+        self, run: RunState, failure: _TurnError, why: str, now: float
+    ) -> bool:
+        run.retry_kind = "fallback"
+        run.retry_reason = f"{failure.label}; {why}"
+        run.retry_due_at = now
+        self._record(
+            run,
+            "turn.fallback_planned",
+            {"model": self._effective_model(run), "reason": run.retry_reason},
+        )
         del run.retry_history[:-_MAX_RETRY_HISTORY]
         self._ensure_retry_task(run)
         return True
@@ -3725,14 +4567,24 @@ class OpenCodeController:
     async def _switch_to_fallback(
         self, run: RunState, failure: _TurnError
     ) -> str | None:
-        """Switch to the first allowed fallback model that is not failing."""
+        """Switch to the first allowed fallback model that has not failed.
+
+        Each attempt is charged before it is sent, so the saved budget never
+        lags behind the session's model. It is refunded only when the switch
+        certainly did not happen: a lost response may hide one that did.
+        """
         current = self._effective_model(run)
-        for candidate in self.model_policy.fallbacks:
-            if candidate == current:
-                continue
+        candidates = self._fallback_candidates(run, failure)
+        run.fallback_ruled_out |= self._ruled_out_by(run, failure)
+        for candidate in candidates:
+            if run.fallbacks_used >= MAX_FALLBACKS_PER_RUN:
+                break
+            run.fallbacks_used += 1
             try:
                 await self.switch_run_model(run.run_id, candidate)
             except (ValueError, httpx.HTTPError) as exc:
+                if _certainly_not_applied(exc):
+                    run.fallbacks_used -= 1
                 self._record(
                     run,
                     "turn.fallback_refused",
@@ -4066,6 +4918,16 @@ class OpenCodeController:
             payload["child_status"] = dict(sorted(counts.items()))
         if run.subagents != "inherit":
             payload["subagents"] = subagents_payload(run.subagents)
+        if run.compactions:
+            payload["compactions"] = run.compactions
+        if run.fallback_models is not None:
+            payload["fallback_models"] = list(run.fallback_models)
+        if run.fallbacks_used:
+            payload["fallbacks_used"] = run.fallbacks_used
+        if flags := _run_flags(run):
+            payload["flags"] = [
+                {"code": code, "detail": REPLY_FLAGS[code]} for code in flags
+            ]
         if run.phase not in _LIVE_PHASES:
             payload["workspace_quiescence"] = "unverified"
         if run.background_jobs_pending is not None:
@@ -4758,6 +5620,9 @@ class OpenCodeController:
                 previous_intent = run.cancel_requested
                 # Once set, no new MCP command may register a backend dispatch.
                 run.cancel_requested = True
+                stall_task = run.stall_task
+                if stall_task is not None and not stall_task.done():
+                    stall_task.cancel()
                 if run.retry_due_at is not None:
                     self._record(run, "turn.retry_cancelled", {})
                     self._reset_retry(run)
@@ -5679,7 +6544,12 @@ class OpenCodeController:
             for run in self._runs.values():
                 tasks.extend(
                     cast("asyncio.Task[Any]", task)
-                    for task in (run.poll_task, run.reconcile_task, run.retry_task)
+                    for task in (
+                        run.poll_task,
+                        run.reconcile_task,
+                        run.retry_task,
+                        run.stall_task,
+                    )
                     if task is not None and not task.done()
                 )
             for task in tasks:

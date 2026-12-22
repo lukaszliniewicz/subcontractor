@@ -28,6 +28,7 @@ from mcp.server.mcpserver import MCPServer
 from child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
 from controller import OpenCodeController, RunPhase, WaitUntil
 from dashboard import RunningDashboard, start_dashboard
+from model_policy import validate_model
 from operations import RunOperations
 from profile_store import ProfileStore
 
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 SERVER_NAME = "subcontractor"
-SERVER_VERSION = "0.8.0"
+SERVER_VERSION = "0.9.0"
 
 
 def _resolve_opencode_binary() -> str:
@@ -265,7 +266,8 @@ mcp = MCPServer(
         "pushing or deploying. A run that hits a short provider rate limit or "
         "server error stays running while the service retries it (the snapshot "
         "shows a retry object); only when those retries are used up does it "
-        "switch to a configured fallback model. Quota errors fail at once."
+        "switch to a configured fallback model. Quota and routing errors switch "
+        "at once to another provider's fallback, or fail when there is none."
     ),
 )
 
@@ -670,6 +672,7 @@ async def doctor() -> str:
             "home": str(Path.home()),
             "allowed_roots": [str(root) for root in ALLOWED_ROOTS],
             "max_concurrent_runs": controller.max_concurrent_runs,
+            "service": controller.service_settings(),
             "monitoring": controller.monitoring,
             "monitor_interval_s": controller.monitor_interval_s,
             "default_wait_s": DEFAULT_WAIT_S,
@@ -996,6 +999,7 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     *,
     until: WaitUntil = "activity",
     subagents: str = "inherit",
+    fallback_models: str | None = None,
 ) -> str:
     """Start a durable OpenCode agent run and wait briefly for useful progress.
 
@@ -1016,9 +1020,15 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     them, ``ask`` makes each one a permission request, ``all`` allows any, and
     comma-separated names (``"explore,general"``) allow only those. Change it
     later with set_agent_subagents.
+
+    ``fallback_models`` (comma-separated allowed model IDs, or ``none``)
+    replaces the service's fallback chain for this run. A run switches model
+    when retries of a passing error run out, or at once on a used-up quota or
+    unroutable model (then only to another provider's model); at most twice.
     """
     try:
         setting = normalise_subagents(subagents)
+        chain = _parse_fallbacks(fallback_models)
     except ValueError as exc:
         return json.dumps({"ok": False, "error": str(exc)})
     try:
@@ -1048,6 +1058,7 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
             profile_use=profile_use,
             until=until,
             subagents=setting,
+            fallback_models=chain,
         )
     except Exception as exc:  # noqa: BLE001 - MCP boundary returns structured backend errors
         return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -1230,17 +1241,43 @@ async def set_agent_subagents(run_id: str, subagents: str) -> str:
 
 
 @mcp.tool()
-async def configure_service(max_concurrent_runs: int | None = None) -> str:
+async def configure_service(
+    max_concurrent_runs: int | None = None,
+    compaction_model: str | None = None,
+    stall_minutes: int | None = None,
+) -> str:
     """Read or change service settings; omit every argument to read them.
 
     ``max_concurrent_runs`` limits how many runs may be active at once (1 to
-    500). It is saved and outlasts restarts. Lowering it stops no run: new
-    launches are refused until enough runs finish. The dashboard changes the
-    same setting.
+    500). Lowering it stops no run: new launches are refused until enough
+    runs finish. The dashboard changes the same setting.
+
+    ``compaction_model`` chooses who writes a run's summary when OpenCode
+    compacts its history: ``session`` (default) uses the run's own model,
+    which always fits its history; ``opencode`` keeps OpenCode's own
+    configuration; a model ID uses that model for every run. A compaction
+    model with a smaller context window than the run's model makes runs
+    compact again and again. Applies from the next service restart, and only
+    to this service's OpenCode server.
+
+    ``stall_minutes`` (default 15, 0 turns it off): a busy run that shows no
+    progress for this long, with no tool, subagent or background job still
+    working, is interrupted and asked to continue, at most twice; a run still
+    silent after that is flagged ``stalled``.
+
+    Settings are saved and outlast restarts.
     """
-    if max_concurrent_runs is None:
-        return json.dumps({"ok": True, **controller.service_settings()})
-    return json.dumps(await _operations().set_run_limit(max_concurrent_runs))
+    operations = _operations()
+    result: dict[str, Any] = {"ok": True}
+    if max_concurrent_runs is not None:
+        result = await operations.set_run_limit(max_concurrent_runs)
+    if result.get("ok") and compaction_model is not None:
+        result = await operations.set_compaction_model(compaction_model)
+    if result.get("ok") and stall_minutes is not None:
+        result = await operations.set_stall_minutes(stall_minutes)
+    if result.get("ok"):
+        result = {**result, **controller.service_settings()}
+    return json.dumps(result)
 
 
 @mcp.tool()
@@ -1284,6 +1321,20 @@ async def delete_agent(run_id: str) -> str:
     refused deletion changes nothing and can be repeated.
     """
     return json.dumps(await _operations().delete(run_id))
+
+
+def _parse_fallbacks(value: str | None) -> tuple[str, ...] | None:
+    """Read run_agent's fallback_models: None follows the service's chain."""
+    if value is None:
+        return None
+    text = value.strip()
+    if text.lower() in {"", "default", "service"}:
+        return None
+    if text.lower() == "none":
+        return ()
+    return tuple(
+        validate_model(item.strip()) for item in text.split(",") if item.strip()
+    )
 
 
 def _read_opencode_config() -> dict[str, Any]:

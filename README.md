@@ -38,7 +38,7 @@ project's first name.
 | `cancel_agent` | Attempt to stop the root, its descendants and their OpenCode-managed background jobs |
 | `set_agent_subagents` | Allow, forbid or limit the subagents a run may start, from its next turn |
 | `delete_agent` | Permanently delete a stopped run: its OpenCode sessions, subagents included, and its record |
-| `configure_service` | Read or change service settings: how many runs may be active at once |
+| `configure_service` | Read or change service settings: how many runs may be active at once, and which model writes compaction summaries |
 | `open_dashboard` | Return a single-use link that signs a browser on this machine into the dashboard |
 
 The MCP endpoint supports `stdio` and `streamable-http`. By default it runs on
@@ -175,9 +175,42 @@ the retained output in that final result. Exit codes: `0` completed;
 `1` failed, cancelled or interrupted; `2` requires attention
 (permission, input or unconfirmed
 cancellation); `3` the waiter timed out or saw no progress for `--stall`
-seconds; `4` client or protocol error; `130` interrupted locally. A stall
+seconds; `4` client or protocol error; `5` completed but flagged (see
+below); `130` interrupted locally. A stall
 is a lack of observable progress, and stopping the waiter does not stop
 the run.
+
+### Frozen streams and failed compactions
+
+A provider stream sometimes stops sending without closing, leaving a turn
+busy for ever. When a busy run shows no progress (no new message, text,
+reasoning or tool step) for `stall_minutes` (default 15; set with
+`configure_service`, 0 turns it off), and no tool, subagent or background job
+is still working, the service interrupts the turn and asks the agent to carry
+on, at most twice per run. A run still silent after that is flagged
+`stalled`. A turn that fails with `compaction.failed` is retried like a
+passing provider error.
+
+### Results that need a second look
+
+A run can finish as `completed` without delivering what was asked. Its
+snapshot then carries `flags`, each with a `code` and a `detail` saying what
+to do:
+
+- `empty_reply`: the final turn ended with no text, typically right after a
+  compaction. Ask the agent for its report with `message_agent`.
+- `handoff_reply`: on a run that has compacted, the final reply is a
+  hand-over note (what was done, what is left) instead of the result, the
+  pattern of a model that lost the thread after a compaction. Ask it to
+  finish and deliver. Without a compaction, the same headings are read as an
+  ordinary report.
+- `compaction_loop`: three compactions within 60 assistant steps, so each
+  freed too little of the context window (see [Compaction](#compaction)).
+- `stalled`: a busy run stayed silent after two automatic recoveries (see
+  [Frozen streams and failed compactions](#frozen-streams-and-failed-compactions)).
+
+The snapshot also counts the root session's `compactions`, the dashboard
+shows flags on the run, and `wait_for_run.py` exits with `5`.
 
 ## Durable runs and restart semantics
 
@@ -194,10 +227,9 @@ quota, so a run can meet a `429` that clears within seconds. The service retries
 such turns itself instead of ending the run.
 
 - **What is retried.** `provider.rate-limit`, and HTTP 429, 500, 502, 503 and 529
-  without a quota type, plus OpenCode's internal `Failed to execute statement`.
-  Quota, billing, authentication, context-length and other 4xx errors
-  (`provider.go-limit` among them) are never retried; the run fails at once
-  with the provider's reason, as before.
+  without a quota type, OpenCode's internal `Failed to execute statement`, and
+  `compaction.failed`. Quota, billing, authentication, context-length and other
+  4xx errors (`provider.go-limit` among them) are never retried.
 - **How.** The run stays `running`. After the wait, the service sends one fixed
   continuation prompt to the same session ("Your previous request stopped on a
   temporary provider error; nothing was rolled back. Continue from where you
@@ -209,11 +241,20 @@ such turns itself instead of ending the run.
   total (`_RETRY_MAX_ATTEMPTS`, `_RETRY_TOTAL_WAIT_S` in `controller.py`). A
   retry-after longer than 5 minutes (`_RETRY_MAX_DELAY_S`) is not waited for.
   A retry that succeeds ends the series; a later failure starts a new one.
-- **Fallback.** When the retries are used up and the model policy has
-  `fallback_models`, the run switches to the first allowed fallback that is not
-  the failing model and gets the continuation once more. The switch is
-  recorded as `model.switched` and `turn.fallback`. If that also fails, the run
-  ends as `failed`.
+- **Fallback.** When the retries are used up, the run switches to the first
+  model of its fallback chain that has not failed in this run (in any variant)
+  and gets the continuation once more. A used-up quota or an unroutable model
+  (`provider.go-limit`, quota and billing errors, `provider.no-route`,
+  "Endpoint is unavailable") is not waited out: the run switches at once, and
+  only to a model from another provider, since the same provider shares the
+  quota or route; later switches avoid that provider too. The chain is the model policy's `fallback_models`
+  (`configure_models`), or the run's own `run_agent(fallback_models=...)`
+  (comma-separated allowed models, or `none` for no fallback). A run switches
+  at most twice in all (`MAX_FALLBACKS_PER_RUN`), counting a switch whose
+  outcome is unknown because OpenCode's answer was lost; snapshots show
+  `fallbacks_used` and any `fallback_models` of the run's own. The switch is
+  recorded as `model.switched` and `turn.fallback`. Without a usable fallback
+  the run ends as `failed` with the provider's reason.
 - **Visibility.** `wait_agent` and `list_runs` show the run as `running`.
   `wait_agent` snapshots carry a `retry` object (`kind`, `attempt`, `retry_at`,
   `in_s`, `reason`) while a continuation is pending, and the activity log gets
@@ -232,6 +273,34 @@ such turns itself instead of ending the run.
   `wait_agent` refreshes it, re-arms the retry and moves it back to `running`.
   The continuation is sent only if the failed turn is still the session's
   latest state, so it is never sent twice.
+
+## Compaction
+
+When a run's history nears its model's context window, OpenCode compacts it:
+the compaction agent's model summarises the older history and the run
+continues from the summary. OpenCode fits that history into the *compaction*
+model's window, not the run's. A compaction model with a smaller window than
+the run's model can therefore digest only part of the history each time, and
+the run compacts again a few steps later, over and over; each pass costs a
+summarising call.
+
+By default this service makes every run compact with its own model, which
+always fits its own history. It does so only for the OpenCode server it starts,
+through `OPENCODE_CONFIG_CONTENT`, so the OpenCode desktop app and CLI keep
+your configured compaction model. `configure_service(compaction_model=...)`
+changes this: `session` (the default), `opencode` to keep OpenCode's own
+configuration, or an allowed model ID to have that model write every summary.
+The setting is saved and applies from the next service restart. A saved model
+is checked against the model policy again whenever OpenCode starts: one the
+policy no longer allows is not used, runs compact with their own model, and
+`compaction_warning` says why.
+
+OpenCode's configuration can set a compaction model but not remove one set
+elsewhere, so `session` names a deliberately unresolvable model, for which
+OpenCode falls back to the session's own. The service checks every compaction
+it sees: run activity records each one with the model that wrote it, and if a
+summary was written by another model than the run's, `doctor` and
+`configure_service` report it under `compaction_warning`.
 
 ## Safety and access
 
@@ -499,6 +568,10 @@ A restart stops the OpenCode backend, so runs in flight come back as
 Before a rollback, check that the saved state and model policy suit the older
 version (in particular [catalogue mode](#model-selection-failover-and-reusable-profiles)),
 and restore a backup only when necessary, keeping newer state aside.
+Versions before 0.9.0 do not know a run's own `fallback_models`: they ignore
+it, and drop it when they save the run, so after a rollback past 0.9.0 such
+runs follow the service's fallback chain. Cancel runs that rely on
+`fallback_models="none"` before rolling back.
 
 ## Model selection, failover and reusable profiles
 

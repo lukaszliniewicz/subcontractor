@@ -654,6 +654,17 @@ function runRow(run, at) {
       }),
     );
   }
+  for (const code of run.flags ?? []) {
+    const flag = FLAG_LABELS[code];
+    meta.push(
+      h("span", {
+        class: "badge",
+        dataset: { tone: "attn" },
+        text: flag?.label ?? code,
+        title: flag?.title ?? null,
+      }),
+    );
+  }
   if (run.usage && run.usage.total > 0) {
     const cost = ["reported", "partial"].includes(run.usage.cost_status) ? ` · ${costText(run.usage)}` : "";
     meta.push(
@@ -1111,6 +1122,7 @@ function renderDetailHead() {
         ? fact("Cost", h("span", { title: costTitle(run.usage), text: costText(run.usage) }))
         : null,
       run.retry_due_at ? fact("Retry", `resumes at ${clockFormat.format(run.retry_due_at * 1000)}`) : null,
+      run.compactions ? fact("Compactions", String(run.compactions)) : null,
     ),
     h(
       "div",
@@ -2112,6 +2124,22 @@ function isInflight(key) {
 }
 
 class ControlError extends Error {}
+
+// Problems a finished run's status does not show; see the README.
+const FLAG_LABELS = {
+  empty_reply: {
+    label: "empty reply",
+    title: "The final reply has no text. Ask the agent for its report.",
+  },
+  handoff_reply: {
+    label: "hand-over reply",
+    title: "The final reply is a hand-over note, not the result. Ask the agent to finish and deliver.",
+  },
+  compaction_loop: {
+    label: "compaction loop",
+    title: "The run compacted its history repeatedly within a few steps.",
+  },
+};
 
 async function post(runId, action, body) {
   return postTo(`/api/runs/${encodeURIComponent(runId)}/${action}`, body);

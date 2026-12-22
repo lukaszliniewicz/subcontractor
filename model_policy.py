@@ -213,6 +213,20 @@ class ModelPolicy:
             return False
         return self.model_access == "catalogue" or self._allowlisted_variant(model)
 
+    def could_permit(self, model: str) -> bool:
+        """Whether ``model`` is allowed, provided OpenCode advertises it.
+
+        Needs no catalogue. The catalogue only confirms that OpenCode knows a
+        model; where OpenCode itself resolves the name (a compaction model), a
+        name it does not know is never used.
+        """
+        if model in self.allowed or self._allowlisted_variant(model):
+            return True
+        if self.model_access != "catalogue":
+            return False
+        base = model.partition("#")[0]
+        return self.ceiling is None or bool({model, base} & set(self.ceiling))
+
     def permits(self, model: str, catalogue: ModelCatalogue | None = None) -> bool:
         """Whether ``model`` may be launched under the current policy."""
         if model in self.allowed:

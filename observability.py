@@ -80,6 +80,8 @@ class RunObservation(TypedDict):
     last_activity_at: float | None  # Unix time of the newest activity entry
     output_chars: int  # total output produced, including evicted text
     retry_due_at: float | None  # Unix time of a pending automatic retry
+    flags: list[str]  # problems the status does not show (empty_reply, ...)
+    compactions: int  # completed compactions of the root session
     # Tokens and cost across the run's whole session tree, as OpenCode reports
     # them; None while no session has reported any. A cost of 0 next to tokens
     # carries ``cost_status`` "unreported", not "free".

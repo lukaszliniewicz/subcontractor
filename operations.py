@@ -294,6 +294,20 @@ class RunOperations:
         except Exception as exc:  # noqa: BLE001 - MCP boundary
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    async def set_compaction_model(self, value: object) -> dict[str, Any]:
+        """Choose which model writes compaction summaries for runs."""
+        try:
+            return await self.controller.set_compaction_model(value)
+        except Exception as exc:  # noqa: BLE001 - MCP boundary
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    async def set_stall_minutes(self, value: object) -> dict[str, Any]:
+        """Set how long a busy run may stay silent before it is resumed."""
+        try:
+            return await self.controller.set_stall_minutes(value)
+        except Exception as exc:  # noqa: BLE001 - MCP boundary
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     def _read_only_profile(self, agent: str) -> bool:
         try:
             return bool(self.profile_store.get(agent)["read_only"])

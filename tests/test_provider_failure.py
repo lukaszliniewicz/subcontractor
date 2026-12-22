@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 import controller as controller_module
@@ -446,9 +448,10 @@ async def test_server_errors_are_retried_too(
 
 @pytest.mark.asyncio
 async def test_quota_error_is_never_retried(tmp_path: Path) -> None:
-    """provider.go-limit ends the run at once, as before."""
+    """provider.go-limit is not waited out; the same provider cannot help."""
     session = Session(QUOTA_ERROR, [None])
-    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    same_provider = "azure-foundry/other-model"
+    controller, run = _recovering(tmp_path, session, fallbacks=(same_provider,))
     await controller._poll(run)
     assert run.phase == "failed"
     assert run.error is not None
@@ -457,6 +460,42 @@ async def test_quota_error_is_never_retried(tmp_path: Path) -> None:
     assert session.prompts == []
     assert session.model_posts == []
     assert not _events(run, "turn.retry")
+
+
+@pytest.mark.asyncio
+async def test_quota_error_switches_to_another_provider_at_once(
+    tmp_path: Path,
+) -> None:
+    """A used-up quota skips the retries and moves to another provider's model."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    await _drive(controller, run, lambda: run.phase == "completed")
+    assert not _events(run, "turn.retry")
+    assert run.model == FALLBACK
+    assert run.fallbacks_used == 1
+    assert len(session.prompts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_routing_error_switches_before_retrying(tmp_path: Path) -> None:
+    """A 503 no-route is a routing failure first, a passing error second."""
+    no_route = {"type": "provider.no-route", "status": 503, "message": "no route"}
+    session = Session(no_route, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    await _drive(controller, run, lambda: run.phase == "completed")
+    assert not _events(run, "turn.retry")
+    assert run.model == FALLBACK
+
+
+@pytest.mark.asyncio
+async def test_a_runs_own_chain_replaces_the_services(tmp_path: Path) -> None:
+    """fallback_models on the run wins; an empty chain means no fallback."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    run.fallback_models = ()
+    await controller._poll(run)
+    assert run.phase == "failed"
+    assert session.model_posts == []
 
 
 @pytest.mark.asyncio
@@ -637,3 +676,136 @@ async def test_rate_limited_model_cools_down_for_other_runs(tmp_path: Path) -> N
         _drive(controller, run_a, lambda: run_a.phase == "completed"),
         _drive(controller, run_b, lambda: run_b.phase == "completed"),
     )
+
+
+@pytest.mark.asyncio
+async def test_a_run_switches_model_at_most_twice(tmp_path: Path) -> None:
+    """Two quota failures switch twice; the third ends the run."""
+    third = "vendor/third-model"
+    session = Session(QUOTA_ERROR, [QUOTA_ERROR, QUOTA_ERROR, None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK, third))
+    await _drive(controller, run, lambda: run.phase in {"failed", "completed"})
+    assert controller_module.MAX_FALLBACKS_PER_RUN == 2
+    assert [body["id"] for body in session.model_posts] == [
+        "deepseek-v4.1-flash",
+        "third-model",
+    ]
+    assert run.fallbacks_used == 2
+    assert run.phase == "failed"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_gives_the_run_its_own_chain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """fallback_models on run_agent reaches the run, and none disables it."""
+    import server  # noqa: PLC0415
+
+    controller = OpenCodeController(
+        "opencode",
+        MODEL,
+        state_path=tmp_path / "state" / "runs.db",
+        allowed_models=[MODEL, FALLBACK],
+    )
+    created: list[str] = []
+
+    async def request(method: str, path: str, **kwargs: Any) -> httpx.Response:  # noqa: ANN401
+        del kwargs
+        created.append(f"ses_{len(created)}")
+        return httpx.Response(
+            200,
+            json={"data": {"id": created[-1]}},
+            request=httpx.Request(method, f"http://127.0.0.1:1{path}"),
+        )
+
+    monkeypatch.setattr(server, "controller", controller)
+    monkeypatch.setattr(
+        server, "_effective_model_for_agent", AsyncMock(return_value=MODEL)
+    )
+    monkeypatch.setattr(controller, "_ensure_server", AsyncMock())
+    monkeypatch.setattr(controller, "_request", request)
+    monkeypatch.setattr(controller, "_post_prompt", AsyncMock(return_value={}))
+    for chain, expected in ((FALLBACK, (FALLBACK,)), ("none", ())):
+        response = json.loads(
+            await server.run_agent(
+                "Task", str(tmp_path), agent="build", wait_s=0, fallback_models=chain
+            )
+        )
+        assert response["ok"] is True
+        assert controller._runs[response["run_id"]].fallback_models == expected
+    refused = json.loads(
+        await server.run_agent(
+            "Task", str(tmp_path), agent="build", fallback_models="vendor/unlisted"
+        )
+    )
+    assert refused["ok"] is False
+    assert "not allowed" in refused["error"]
+    assert len(created) == 2  # refused before a session was created
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_never_returns_to_what_already_failed(tmp_path: Path) -> None:
+    """A chain listing the starting model, or its provider, moves on instead."""
+    third = "vendor/third-model"
+    session = Session(QUOTA_ERROR, [QUOTA_ERROR, None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK, third))
+    same_provider = f"{MODEL.partition('/')[0]}/other-model"
+    run.fallback_models = (MODEL, same_provider, FALLBACK, third)
+    await _drive(controller, run, lambda: run.phase in {"failed", "completed"})
+    assert run.phase == "completed"
+    assert run.model == third
+    # What was ruled out outlasts a restart, like the switches used.
+    controller._persist(run)
+    restarted = OpenCodeController(
+        "opencode", MODEL, state_path=tmp_path / "state.sqlite3"
+    )
+    saved = restarted._runs[run.run_id]
+    assert {MODEL, FALLBACK} <= saved.fallback_ruled_out
+    assert saved.fallback_ruled_out == run.fallback_ruled_out
+    assert saved.fallbacks_used == 2
+
+
+def test_a_variant_of_the_failed_model_is_not_a_fallback(tmp_path: Path) -> None:
+    """Another reasoning effort of a rate-limited model shares its limit."""
+    session = Session(_rate_limit(None), [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    run.model = f"{MODEL}#max"
+    run.fallback_models = (MODEL, f"{MODEL}#high", FALLBACK)
+    failure = controller_module._TurnError(_rate_limit(None), "msg_1", None)
+    assert controller._fallback_candidates(run, failure) == [FALLBACK]
+
+
+@pytest.mark.parametrize(
+    ("error", "charged"),
+    [
+        (ValueError("run has an in-flight control"), 0),
+        (httpx.ConnectError("refused"), 0),
+        (httpx.ReadTimeout("response lost"), 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_switch_that_may_have_happened_uses_the_budget(
+    tmp_path: Path, error: Exception, charged: int
+) -> None:
+    """Only a switch that certainly did not happen is refunded."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    controller.switch_run_model = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    failure = controller_module._TurnError(QUOTA_ERROR, "msg_1", None)
+    assert await controller._switch_to_fallback(run, failure) is None
+    assert run.fallbacks_used == charged
+
+
+@pytest.mark.asyncio
+async def test_a_runs_chain_must_name_allowed_models(tmp_path: Path) -> None:
+    """run_agent's fallback_models are parsed and checked against the policy."""
+    import server  # noqa: PLC0415
+
+    assert server._parse_fallbacks(None) is None
+    assert server._parse_fallbacks(" none ") == ()
+    assert server._parse_fallbacks("a/b, c/d#max") == ("a/b", "c/d#max")
+    session = Session(QUOTA_ERROR, [None])
+    controller, _ = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    assert await controller.check_fallback_models((FALLBACK, FALLBACK)) == (FALLBACK,)
+    with pytest.raises(ValueError, match="not allowed"):
+        await controller.check_fallback_models(("vendor/unlisted",))
