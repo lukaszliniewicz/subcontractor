@@ -22,6 +22,7 @@ project's first name.
 | `find_paths` | Find candidate working directories within configured roots |
 | `list_agents` | List native agent profiles with configured and effective models |
 | `find_models` | Look up a model's exact ID by name (`"kimi k3"`, `"sonnet 5.5"`), with price, context and variants |
+| `check_quota` | Say whether a model's quota allows new runs, and how much of the OpenCode Go allowance is used |
 | `list_models`, `configure_models` | Show the model policy and per-provider counts; manage the persistent default, allowlist, fallbacks and access mode |
 | `switch_agent_model` | Change the model of a saved run for its *subsequent* turns |
 | `list_profiles`, `get_profile` | Inspect reusable MCP-managed profiles |
@@ -286,6 +287,33 @@ such turns itself instead of ending the run.
   `wait_agent` refreshes it, re-arms the retry and moves it back to `running`.
   The continuation is sent only if the failed turn is still the session's
   latest state, so it is never sent twice.
+
+### Checking the quota first
+
+`check_quota` answers before a run is started. It refuses a model that a run
+could not use. For the default model, or the one passed as `model`, `status`
+is:
+
+- `available`: the model draws on the OpenCode Go quota, and there is some left.
+- `used_up`: it does, and there is none until `available_at`. `alternatives`
+  lists the configured fallback models that still work; a run started anyway
+  switches to the first of them by itself, unless it was given
+  `fallback_models` of its own.
+- `not_reported`: a free model, or another provider. OpenCode has no figures
+  for these.
+- `unknown`: the figures could not be read (`go_quota_unavailable` says why), or
+  the model list could not, so that the model may be a free one.
+
+`go_quota` shows the rolling, weekly and monthly allowance, with the share used
+and the time of the next reset. Go by `limited` rather than by the percentage:
+it is what OpenCode Go itself reports. The figures are cached for 30 seconds.
+
+OpenCode reads them from its Console, so the service's OpenCode database needs
+a sign-in with an OpenCode account that has a Go plan
+(`opencode auth login opencode --standalone`, with
+`OPENCODE_DB=subcontractor.db` in front if the service has a
+[database of its own](#opencodes-database)). A Go API key alone is not enough.
+The route is experimental; I verified it on OpenCode 2.6.6.
 
 ## Compaction
 

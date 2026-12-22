@@ -45,6 +45,7 @@ from observability import (
     RunObservation,
     ServiceObservation,
 )
+from quota import QuotaUnavailableError, QuotaWindow, read_go_quota
 from state_store import RunStore
 from usage import Sums, UsageLedger, parse_session_usage, run_sums
 
@@ -70,6 +71,10 @@ _HTTP_NOT_FOUND = 404
 _HTTP_BAD_REQUEST = 400
 _HTTP_METHOD_NOT_ALLOWED = 405
 _BACKGROUND_JOB_PATH = "/api/experimental/job"
+_USAGE_LIMITS_PATH = "/api/experimental/usage/limits"
+# OpenCode itself gives up on its Console after 15 seconds.
+_USAGE_LIMITS_TIMEOUT_S = 20.0
+_GO_QUOTA_TTL_S = 30.0
 # A new backend can initialise its job registry on the first lookup.
 _BACKGROUND_JOB_IO_TIMEOUT_S = 10.0
 _MAX_BACKGROUND_JOBS = 512
@@ -1613,6 +1618,8 @@ class OpenCodeController:
         # say: it may be newer than they are, and a run looked for in the wrong
         # file seems to have lost its session, so retention would delete it.
         self._usual_database = _database_file(_SHARED_DATABASE)
+        self._go_quota: tuple[tuple[QuotaWindow, ...], float] | None = None
+        self._go_quota_lock = asyncio.Lock()
         self._usage = UsageLedger(self._store)
         self.model_policy = ModelPolicy(
             self._store,
@@ -6335,6 +6342,39 @@ class OpenCodeController:
             await self._model_records()
         assert self._catalogue is not None
         return self._catalogue
+
+    async def free_models(self) -> frozenset[str]:
+        """Models known to cost nothing; none when prices cannot be read."""
+        await self.model_catalogue()
+        return self._free_models
+
+    async def go_quota(self) -> tuple[QuotaWindow, ...]:
+        """What is left of the OpenCode Go quota, cached briefly.
+
+        Raises ``QuotaUnavailableError`` when OpenCode cannot tell.
+        """
+        async with self._go_quota_lock:
+            if self._go_quota is not None and time.monotonic() < self._go_quota[1]:
+                return self._go_quota[0]
+            self._go_quota = None
+            try:
+                reply = await self._request(
+                    "GET", _USAGE_LIMITS_PATH, timeout=_USAGE_LIMITS_TIMEOUT_S
+                )
+                quota = read_go_quota(reply.json())
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                message = (
+                    "this OpenCode version does not report usage limits"
+                    if status == _HTTP_NOT_FOUND
+                    else f"OpenCode could not read the usage limits (HTTP {status})"
+                )
+                raise QuotaUnavailableError(message) from exc
+            except (httpx.HTTPError, RuntimeError, OSError, ValueError) as exc:
+                message = f"OpenCode could not be asked: {type(exc).__name__}"
+                raise QuotaUnavailableError(message) from exc
+            self._go_quota = (quota, time.monotonic() + _GO_QUOTA_TTL_S)
+            return quota
 
     async def select_model(
         self, requested: str | None, agent_model: str | None = None
