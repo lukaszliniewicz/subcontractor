@@ -1630,7 +1630,9 @@ async def create_profile(  # noqa: PLR0913 - explicit profile fields
     OpenCode's configuration. The agent looks the tools up when it needs them,
     so many of them do not fill its context. A read-only profile has none by
     default and needs its tools named: choose only ones that change nothing.
-    With read_only=false, omit mcp for every server, or pass [] for none.
+    With read_only=false, omit mcp for every server, or pass [] for none; any
+    list then also allows files outside the work folder, even if OpenCode's
+    configuration restricts external_directory.
     """
     if not PROFILE_MUTATIONS_ENABLED:
         return json.dumps(

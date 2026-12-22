@@ -7,6 +7,8 @@ import hashlib
 import importlib
 import json
 import re
+import sqlite3
+from contextlib import closing
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -197,6 +199,8 @@ def test_writing_profile_can_have_no_mcp_tools(tmp_path: Path) -> None:
         (["b", " a/x ", "b/y", "a/x"], False, ["a/x", "b"]),
         (["a/*"], False, ["a"]),
         (["a/get_*", "a/get_*"], True, ["a/get_*"]),
+        # Not the whole server: "send" has no _.
+        (["a/*_*"], False, ["a/*_*"]),
     ],
 )
 def test_mcp_choice_is_normalised(
@@ -288,6 +292,30 @@ def test_refresh_leaves_used_and_edited_profiles_alone(tmp_path: Path) -> None:
     assert used.read_bytes() == before
     assert edited.read_text() == "my own version"
     assert [item["outdated"] for item in store.list()] == [False, True]
+
+
+def test_refresh_does_not_release_a_recent_reservation(tmp_path: Path) -> None:
+    """Another service may be continuing the run whose record says it ended."""
+    store = ProfileStore(tmp_path / "agent")
+    store.create("used", "Used", "Look")
+    _make_old(store, "mcp-used")
+    state = tmp_path / "runs.sqlite3"
+    run = {
+        "run_id": "run_1",
+        "session_id": "ses_1",
+        "agent": "mcp-used",
+        "phase": "completed",
+    }
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("CREATE TABLE runs (run_id TEXT, payload TEXT)")
+        db.execute("INSERT INTO runs VALUES ('run_1', ?)", (json.dumps(run),))
+    use = store.reserve_use("mcp-used")
+    assert use is not None
+    use.bind("run_1", "ses_1", state)
+    assert store.refresh()["in_use"] == ["mcp-used"]
+    with closing(sqlite3.connect(store.uses_path)) as db, db:
+        db.execute("UPDATE profile_uses SET created_at = created_at - 3600")
+    assert store.refresh()["refreshed"] == ["mcp-used"]
 
 
 def test_service_start_refreshes_unless_mutations_are_off(
@@ -388,13 +416,20 @@ async def test_create_profile_warns_about_servers_it_cannot_find(
 async def test_create_profile_warns_when_a_rule_reaches_another_server(
     server: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The tools of docs and docs_old all have names that begin with docs_."""
-    reply = _servers(docs="connected", docs_old="connected", documents="connected")
+    """The tools of my.docs and my_docs have the same names in OpenCode's rules."""
+    names = ("my.docs", "my_docs", "my_docs_old", "my_documents", "docs")
+    reply = _servers(**dict.fromkeys(names, "connected"))
     result = await _create(
-        server, monkeypatch, tmp_path, reply, read_only=False, mcp=["docs"]
+        server, monkeypatch, tmp_path, reply, mcp=["my.docs/get_page"]
     )
-    assert "rules for docs can also match tools of docs_old" in result["warning"]
-    assert "tools of documents" not in result["warning"]
+    assert "rules for my.docs can also match tools of my_docs;" in result["warning"]
+    assert "rules for my.docs can also match tools of my_docs_old" in result["warning"]
+    assert "tools of my_documents" not in result["warning"]
+    assert "tools of docs" not in result["warning"]
+    whole = await _create(
+        server, monkeypatch, tmp_path / "b", reply, read_only=False, mcp=["my_docs"]
+    )
+    assert "rules for my_docs can also match tools of my_docs_old" in whole["warning"]
 
 
 @pytest.mark.asyncio
