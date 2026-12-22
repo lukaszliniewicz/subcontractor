@@ -243,18 +243,22 @@ _RETRYABLE_ERROR_TYPES = frozenset({"provider.rate-limit"})
 # Not a provider error, but the same cure: the summariser's next attempt
 # usually fits OpenCode's template.
 _RETRYABLE_TURN_ERRORS = frozenset({"compaction.failed"})
-# Errors that waiting will not cure but another provider may: a used-up quota
-# or a model the provider cannot route. These switch to a fallback at once,
-# to a model from another provider.
-_SWITCH_TYPE_MARKERS = ("go-limit", "quota", "no-route", "billing", "credit")
-_SWITCH_TEXT_MARKERS = (
+# Errors that waiting will not cure but another model may: a used-up quota,
+# which leaves the provider's free models usable, or a model the provider
+# cannot route. These switch to a fallback at once.
+_QUOTA_TYPE_MARKERS = ("go-limit", "quota", "billing", "credit")
+_QUOTA_TEXT_MARKERS = (
     "insufficient_quota",
     "exceeded your current quota",
     "usage limit",
     "weekly limit",
     "monthly limit",
-    "endpoint is unavailable",
 )
+_ROUTE_TYPE_MARKERS = ("no-route",)
+_ROUTE_TEXT_MARKERS = ("endpoint is unavailable",)
+# Marks a provider's paid models, as "provider/#paid", among what a run has
+# ruled out; no model ID has an empty name.
+_PAID_MODELS = "#paid"
 # Model switches one run may make in all, across failures.
 MAX_FALLBACKS_PER_RUN = 2
 # Models one run's own fallback chain may name.
@@ -359,6 +363,26 @@ def _model_details(info: dict[str, Any]) -> dict[str, Any]:
     return details
 
 
+def _free_models(records: list[dict[str, Any]]) -> frozenset[str]:
+    """Models priced at zero by a provider that prices others above it.
+
+    A provider whose prices are all zero reports none (a self-hosted or
+    subscription-billed one), so its zeros do not mean free.
+    """
+    prices: dict[str, float] = {}
+    for info in records:
+        cost = _as_dict(next(iter(_as_list(info.get("cost"))), None))
+        amounts = [cost.get(key) for key in ("input", "output")]
+        if all(_finite_number(amount) for amount in amounts):
+            prices[str(info["_model"])] = sum(cast("list[float]", amounts))
+    charging = {model.partition("/")[0] for model, price in prices.items() if price > 0}
+    return frozenset(
+        model
+        for model, price in prices.items()
+        if price == 0 and model.partition("/")[0] in charging
+    )
+
+
 def _observable_state(run: RunState) -> tuple[object, ...]:
     """What a wait_agent caller can see change between two snapshots."""
     return (
@@ -422,11 +446,9 @@ class _TurnError:
             or self.status == _HTTP_TOO_MANY_REQUESTS
         )
 
-    @property
-    def switchable(self) -> bool:
-        """Whether another provider's model may succeed where waiting will not."""
+    def _mentions(self, types: tuple[str, ...], texts: tuple[str, ...]) -> bool:
         kind = (self.error_type or "").casefold()
-        if any(marker in kind for marker in _SWITCH_TYPE_MARKERS):
+        if any(marker in kind for marker in types):
             return True
         body = _as_dict(self.error.get("response")).get("body")
         text = " ".join(
@@ -434,7 +456,19 @@ class _TurnError:
             for value in (self.error.get("message"), body)
             if isinstance(value, str)
         )
-        return any(marker in text for marker in _SWITCH_TEXT_MARKERS)
+        return any(marker in text for marker in texts)
+
+    @property
+    def quota_spent(self) -> bool:
+        """Whether the provider's paid allowance is used up."""
+        return self._mentions(_QUOTA_TYPE_MARKERS, _QUOTA_TEXT_MARKERS)
+
+    @property
+    def switchable(self) -> bool:
+        """Whether another model may succeed where waiting will not."""
+        return self.quota_spent or self._mentions(
+            _ROUTE_TYPE_MARKERS, _ROUTE_TEXT_MARKERS
+        )
 
     @property
     def transient(self) -> bool:
@@ -1392,8 +1426,9 @@ class RunState:
     fallback_models: tuple[str, ...] | None = None
     # Fallback switches made so far, never reset (MAX_FALLBACKS_PER_RUN).
     fallbacks_used: int = 0
-    # Models that failed in this run (without variant) and, as "provider/",
-    # providers whose quota or route failed. Fallbacks never return to them.
+    # Models that failed in this run (without variant), providers whose route
+    # failed ("provider/") and those whose quota did ("provider/#paid", their
+    # paid models). Fallbacks never return to them.
     fallback_ruled_out: set[str] = field(default_factory=set[str])
     retry_history: list[str] = field(default_factory=list)
     retry_sending: bool = False
@@ -1516,6 +1551,8 @@ class OpenCodeController:
         self.catalogue_settle_s = catalogue_settle_s
         self._catalogue_lock = asyncio.Lock()
         self._catalogue: dict[str, frozenset[str]] | None = None
+        # Models known to cost nothing at a provider that charges for others.
+        self._free_models: frozenset[str] = frozenset()
         self._catalogue_expires_at = 0.0
         # Curated-list providers absent from the last catalogue read.
         self.catalogue_missing_providers: tuple[str, ...] = ()
@@ -3715,6 +3752,14 @@ class OpenCodeController:
                         active_ids.update(active_after_jobs)
                         background_clear = not run.background_jobs_pending
 
+        failure = (
+            _latest_turn_error(messages)
+            if outcome == "failed" and messages_ok
+            else None
+        )
+        if failure is not None and failure.message_id != run.retry_failure_id:
+            await self._learn_prices(run, failure)
+
         async with run.control_lock:
             if run.phase in {"cancelled", "cancel_unconfirmed"}:
                 return
@@ -4015,9 +4060,7 @@ class OpenCodeController:
                     changed = True
                 if outcome == "failed":
                     before = self._retry_signature(run)
-                    recovering = self._plan_retry(
-                        run, _latest_turn_error(messages) if messages_ok else None
-                    )
+                    recovering = self._plan_retry(run, failure)
                     next_phase = "running" if recovering else "failed"
                     if self._retry_signature(run) != before:
                         changed = True
@@ -4315,8 +4358,8 @@ class OpenCodeController:
             return False  # already answered; the run ends as failed
         run.retry_failure_id = failure.message_id
         # A quota or routing failure is not waited out, even when its HTTP
-        # status (503, say) would otherwise be retried, if a model from
-        # another provider can take over.
+        # status (503, say) would otherwise be retried, if another model can
+        # take over.
         if failure.switchable and self._fallback_candidates(run, failure):
             return self._plan_fallback(
                 run, failure, "waiting will not help", time.time()
@@ -4409,23 +4452,53 @@ class OpenCodeController:
         if run.fallbacks_used >= MAX_FALLBACKS_PER_RUN:
             return []
         ruled_out = run.fallback_ruled_out | self._ruled_out_by(run, failure)
-        return [
-            item
-            for item in self._fallback_chain(run)
-            if item.partition("#")[0] not in ruled_out
-            and f"{item.partition('/')[0]}/" not in ruled_out
-        ]
+
+        def usable(item: str) -> bool:
+            model = item.partition("#")[0]
+            provider = f"{model.partition('/')[0]}/"
+            if model in ruled_out or provider in ruled_out:
+                return False
+            spent = f"{provider}{_PAID_MODELS}" in ruled_out
+            return not spent or model in self._free_models
+
+        return [item for item in self._fallback_chain(run) if usable(item)]
 
     def _ruled_out_by(self, run: RunState, failure: _TurnError) -> set[str]:
         """What ``failure`` of the run's current model rules out as a fallback.
 
-        The model in any variant and, after a quota or routing failure, its
-        whole provider, which shares the quota or the route.
+        The model in any variant; after a used-up quota also the provider's
+        other paid models, which share it (a free model has a limit of its
+        own); after a routing failure the whole provider.
         """
         model = self._effective_model(run).partition("#")[0]
+        provider = f"{model.partition('/')[0]}/"
+        if failure.quota_spent:
+            if model in self._free_models:
+                return {model}
+            return {model, f"{provider}{_PAID_MODELS}"}
         if failure.switchable:
-            return {model, f"{model.partition('/')[0]}/"}
+            return {model, provider}
         return {model}
+
+    async def _learn_prices(self, run: RunState, failure: _TurnError) -> None:
+        """Read the model list if a used-up quota makes free models matter."""
+        provider = self._effective_model(run).partition("/")[0]
+        known = (
+            self._catalogue is not None
+            and provider not in self.catalogue_missing_providers
+        )
+        relevant = failure.quota_spent and any(
+            item.partition("/")[0] == provider for item in self._fallback_chain(run)
+        )
+        if known or not relevant:
+            return
+        try:
+            await self.model_catalogue()
+        except (httpx.HTTPError, RuntimeError, OSError, ValueError) as exc:
+            # Without prices the provider's models all count as paid.
+            logging.getLogger(__name__).warning(
+                "model prices unavailable: %s", _describe_error(exc)
+            )
 
     def _plan_fallback(
         self, run: RunState, failure: _TurnError, why: str, now: float
@@ -4574,6 +4647,7 @@ class OpenCodeController:
         certainly did not happen: a lost response may hide one that did.
         """
         current = self._effective_model(run)
+        await self._learn_prices(run, failure)
         candidates = self._fallback_candidates(run, failure)
         run.fallback_ruled_out |= self._ruled_out_by(run, failure)
         for candidate in candidates:
@@ -5991,6 +6065,12 @@ class OpenCodeController:
                 break
             await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
         self._catalogue = catalogue
+        # A provider still loading keeps what was known about it.
+        self._free_models = _free_models(records) | {
+            model
+            for model in self._free_models
+            if model.partition("/")[0] not in loaded
+        }
         self._catalogue_expires_at = time.monotonic() + (
             _CATALOGUE_INCOMPLETE_TTL_S if missing else self.catalogue_ttl_s
         )

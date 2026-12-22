@@ -245,14 +245,17 @@ such turns itself instead of ending the run.
   model of its fallback chain that has not failed in this run (in any variant)
   and gets the continuation once more. A used-up quota or an unroutable model
   (`provider.go-limit`, quota and billing errors, `provider.no-route`,
-  "Endpoint is unavailable") is not waited out: the run switches at once, and
-  only to a model from another provider, since the same provider shares the
-  quota or route; later switches avoid that provider too. The chain is the model policy's `fallback_models`
-  (`configure_models`), or the run's own `run_agent(fallback_models=...)`
-  (comma-separated allowed models, or `none` for no fallback). A run switches
-  at most twice in all (`MAX_FALLBACKS_PER_RUN`), counting a switch whose
-  outcome is unknown because OpenCode's answer was lost; snapshots show
-  `fallbacks_used` and any `fallback_models` of the run's own. The switch is
+  "Endpoint is unavailable") is not waited out: the run switches at once. After
+  a used-up quota it skips the provider's other paid models, which share the
+  quota, but may use its free ones (a price of zero where other models of that
+  provider cost something). After a routing error it skips the whole provider.
+  Later switches keep to this. The chain is the model policy's
+  `fallback_models` (`configure_models`), or the run's own
+  `run_agent(fallback_models=...)` (comma-separated allowed models, or `none`
+  for no fallback). A run switches at most twice in all
+  (`MAX_FALLBACKS_PER_RUN`), counting a switch whose outcome is unknown
+  because OpenCode's answer was lost; snapshots show `fallbacks_used` and any
+  `fallback_models` of the run's own. The switch is
   recorded as `model.switched` and `turn.fallback`. Without a usable fallback
   the run ends as `failed` with the provider's reason.
 - **Visibility.** `wait_agent` and `list_runs` show the run as `running`.

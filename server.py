@@ -267,7 +267,8 @@ mcp = MCPServer(
         "server error stays running while the service retries it (the snapshot "
         "shows a retry object); only when those retries are used up does it "
         "switch to a configured fallback model. Quota and routing errors switch "
-        "at once to another provider's fallback, or fail when there is none."
+        "at once to a fallback they do not affect (another provider's or, after "
+        "a used-up quota, a free model), or fail when there is none."
     ),
 )
 
@@ -1023,8 +1024,9 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
 
     ``fallback_models`` (comma-separated allowed model IDs, or ``none``)
     replaces the service's fallback chain for this run. A run switches model
-    when retries of a passing error run out, or at once on a used-up quota or
-    unroutable model (then only to another provider's model); at most twice.
+    when retries of a passing error run out, or at once on a used-up quota
+    (then to a free model or another provider's) or an unroutable model (then
+    to another provider's); at most twice.
     """
     try:
         setting = normalise_subagents(subagents)
