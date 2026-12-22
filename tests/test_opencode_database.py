@@ -7,6 +7,7 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -223,6 +224,11 @@ async def _no_sessions(method: str, url: str, **_: Any) -> httpx.Response:  # no
     return httpx.Response(200, json={"data": []}, request=request)
 
 
+def _connect(controller: OpenCodeController) -> None:
+    controller._ensure_server = AsyncMock()  # type: ignore[method-assign]
+    controller._request = _no_sessions  # type: ignore[assignment, method-assign]
+
+
 @pytest.mark.asyncio
 async def test_a_new_opencode_db_does_not_expose_older_runs_to_retention(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -233,7 +239,7 @@ async def test_a_new_opencode_db_does_not_expose_older_runs_to_retention(
 
     monkeypatch.setenv("OPENCODE_DB", "subcontractor.db")
     controller = _controller(tmp_path)
-    controller._request = _no_sessions  # type: ignore[assignment, method-assign]
+    _connect(controller)
     assert controller._elsewhere(controller._runs["run_old"]) is not None
     assert await controller.prune_expired_runs() == 0
     assert (await controller.delete_run("run_old"))["ok"] is False
@@ -242,7 +248,7 @@ async def test_a_new_opencode_db_does_not_expose_older_runs_to_retention(
     # The same run, with the file it is taken to be in: retention applies.
     monkeypatch.delenv("OPENCODE_DB")
     controller = _controller(tmp_path)
-    controller._request = _no_sessions  # type: ignore[assignment, method-assign]
+    _connect(controller)
     assert await controller.prune_expired_runs() == 1
 
 
@@ -257,7 +263,7 @@ async def test_runs_out_of_reach_do_not_hold_up_retention(tmp_path: Path) -> Non
     _add(controller, "z", phase="completed", database=controller._database_in_use)
     _expire(tmp_path)
     controller = _controller(tmp_path)
-    controller._request = _no_sessions  # type: ignore[assignment, method-assign]
+    _connect(controller)
     assert await controller.prune_expired_runs() == 1
     assert "run_z" not in controller._runs
     assert len(controller._runs) == 25
