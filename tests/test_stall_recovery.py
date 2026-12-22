@@ -270,3 +270,28 @@ async def test_an_uncertain_resend_still_counts(tmp_path: Path) -> None:
     await run.stall_task
     assert run.stall_recoveries == 1
     assert run.activity[-1]["data"]["refunded"] is False
+
+
+@pytest.mark.parametrize("found", ["child", "progress"])
+@pytest.mark.asyncio
+async def test_work_found_during_the_lookup_prevents_the_flag(
+    tmp_path: Path, found: str
+) -> None:
+    """A poll that finds work while jobs are listed is not overruled."""
+    controller, _ = _controller(tmp_path)
+    run = _quiet_run(tmp_path)
+    run.stall_recoveries = 2
+    controller._runs[run.run_id] = run
+
+    async def lookup(_: RunState) -> tuple[object, ...]:
+        if found == "child":
+            run.child_info = {"ses_c": {"status": "running"}}  # type: ignore[dict-item]
+        else:
+            run.last_progress_at = time.time()
+        return ()
+
+    controller._owned_background_jobs = lookup  # type: ignore[method-assign,assignment]
+    controller._check_stall(run, active=True)
+    assert run.stall_task is not None
+    await run.stall_task
+    assert run.stalled is False

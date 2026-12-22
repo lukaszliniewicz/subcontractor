@@ -1092,6 +1092,13 @@ def _progress_signature(messages: list[dict[str, Any]]) -> tuple[object, ...]:
     return (len(messages), newest.get("id"), newest.get("type"), len(parts), size)
 
 
+def _quiet_seconds(run: RunState) -> float:
+    """Seconds since the run last recorded activity or showed progress."""
+    last = run.activity[-1].get("at") if run.activity else run.created_at
+    recorded = float(last) if _finite_number(last) else run.created_at
+    return time.time() - max(recorded, run.last_progress_at)
+
+
 def _latest_tool_running(tool_states: dict[str, str]) -> bool:
     """Whether a tool of the newest assistant message is still executing."""
     if not tool_states:
@@ -1198,13 +1205,27 @@ def _saved_steps(value: object) -> list[int]:
 
 
 def _saved_ids(value: object) -> set[str]:
-    """Saved message IDs, ignoring anything that is not a short string."""
+    """Saved identifiers, ignoring anything that is not a short string."""
     items = cast("list[object]", value) if isinstance(value, list) else []
     return {
         item
         for item in items[-_MAX_COMPACTION_IDS:]
         if isinstance(item, str) and len(item) <= _MAX_ID_CHARS
     }
+
+
+def _certainly_not_applied(exc: ValueError | httpx.HTTPError) -> bool:
+    """Whether a failed request to OpenCode provably changed nothing there.
+
+    True for a local refusal, a connection never made and a 4xx answer; a
+    timeout or a 5xx leaves it open.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.is_client_error
+    return isinstance(
+        exc,
+        ValueError | httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout,
+    )
 
 
 def _saved_models(value: object) -> tuple[str, ...] | None:
@@ -1371,6 +1392,9 @@ class RunState:
     fallback_models: tuple[str, ...] | None = None
     # Fallback switches made so far, never reset (MAX_FALLBACKS_PER_RUN).
     fallbacks_used: int = 0
+    # Models that failed in this run (without variant) and, as "provider/",
+    # providers whose quota or route failed. Fallbacks never return to them.
+    fallback_ruled_out: set[str] = field(default_factory=set[str])
     retry_history: list[str] = field(default_factory=list)
     retry_sending: bool = False
     # Completed compactions of the root session seen so far.
@@ -1571,6 +1595,7 @@ class OpenCodeController:
                     else None
                 ),
                 "fallbacks_used": run.fallbacks_used,
+                "fallback_ruled_out": sorted(run.fallback_ruled_out),
                 "retry_history": run.retry_history,
                 "compactions": run.compactions,
                 "compaction_ids": sorted(run.compaction_ids)[-_MAX_COMPACTION_IDS:],
@@ -1737,6 +1762,7 @@ class OpenCodeController:
                     stall_recoveries=_saved_count(payload.get("stall_recoveries")),
                     fallback_models=_saved_models(payload.get("fallback_models")),
                     fallbacks_used=_saved_count(payload.get("fallbacks_used")),
+                    fallback_ruled_out=_saved_ids(payload.get("fallback_ruled_out")),
                     usage_sessions=_saved_usage_sessions(payload),
                     pending_permissions={
                         key: cast("dict[str, Any]", value)
@@ -4084,23 +4110,8 @@ class OpenCodeController:
         subagents or background jobs, and pending questions are not stalls.
         """
         was = run.stalled
-        if (
-            self.stall_minutes <= 0
-            or not active
-            or run.cancel_requested
-            or run.retry_due_at is not None
-            or run.pending_permissions
-            or run.pending_inputs
-            or run.background_jobs_pending
-            or any(info["status"] == "running" for info in run.child_info.values())
-            or _latest_tool_running(run.tool_states)
-        ):
-            run.stalled = False
-            return was
-        last = run.activity[-1].get("at") if run.activity else run.created_at
-        recorded = float(last) if _finite_number(last) else run.created_at
-        quiet = time.time() - max(recorded, run.last_progress_at)
-        if quiet < self.stall_minutes * 60:
+        quiet = _quiet_seconds(run)
+        if not active or self._stall_excluded(run) or quiet < self.stall_minutes * 60:
             run.stalled = False
             return was
         if run.stalled or (run.stall_task is not None and not run.stall_task.done()):
@@ -4125,6 +4136,19 @@ class OpenCodeController:
         )
         return True
 
+    def _stall_excluded(self, run: RunState) -> bool:
+        """Whether recovery is off or something else explains a quiet run."""
+        return bool(
+            self.stall_minutes <= 0
+            or run.cancel_requested
+            or run.retry_due_at is not None
+            or run.pending_permissions
+            or run.pending_inputs
+            or run.background_jobs_pending
+            or any(info["status"] == "running" for info in run.child_info.values())
+            or _latest_tool_running(run.tool_states)
+        )
+
     async def _recover_stall(
         self, run: RunState, signature: tuple[object, ...], *, flag_only: bool = False
     ) -> None:
@@ -4143,15 +4167,17 @@ class OpenCodeController:
         # treated as busy.
         jobs = await self._owned_background_jobs(run)
         async with run.control_lock:
+            # A poll may have found work or progress during the lookup. The
+            # quiet period is checked only for the flag: announcing a resend
+            # is itself recorded as activity.
             if (
-                self.stall_minutes <= 0
-                or run.cancel_requested
+                self._stall_excluded(run)
                 or run.phase != "running"
-                or run.retry_due_at is not None
                 or run.progress_signature != signature
                 or run.inflight_controls
                 or jobs is None
                 or jobs
+                or (flag_only and _quiet_seconds(run) < self.stall_minutes * 60)
             ):
                 # The run moved on, or someone else acted, since the check.
                 # Recorded as activity, so the quiet period starts again.
@@ -4377,19 +4403,29 @@ class OpenCodeController:
     def _fallback_candidates(self, run: RunState, failure: _TurnError) -> list[str]:
         """Models this run may still switch to after ``failure``, in order.
 
-        After a quota or routing failure only another provider's models are
-        worth trying: the same provider shares the quota or the route.
+        Leaves out what has failed in this run, now or before an earlier
+        switch, so a chain that lists the starting model does not go back to it.
         """
         if run.fallbacks_used >= MAX_FALLBACKS_PER_RUN:
             return []
-        current = self._effective_model(run)
-        provider = current.partition("/")[0]
+        ruled_out = run.fallback_ruled_out | self._ruled_out_by(run, failure)
         return [
             item
             for item in self._fallback_chain(run)
-            if item != current
-            and not (failure.switchable and item.partition("/")[0] == provider)
+            if item.partition("#")[0] not in ruled_out
+            and f"{item.partition('/')[0]}/" not in ruled_out
         ]
+
+    def _ruled_out_by(self, run: RunState, failure: _TurnError) -> set[str]:
+        """What ``failure`` of the run's current model rules out as a fallback.
+
+        The model in any variant and, after a quota or routing failure, its
+        whole provider, which shares the quota or the route.
+        """
+        model = self._effective_model(run).partition("#")[0]
+        if failure.switchable:
+            return {model, f"{model.partition('/')[0]}/"}
+        return {model}
 
     def _plan_fallback(
         self, run: RunState, failure: _TurnError, why: str, now: float
@@ -4531,12 +4567,24 @@ class OpenCodeController:
     async def _switch_to_fallback(
         self, run: RunState, failure: _TurnError
     ) -> str | None:
-        """Switch to the first allowed fallback model that is not failing."""
+        """Switch to the first allowed fallback model that has not failed.
+
+        Each attempt is charged before it is sent, so the saved budget never
+        lags behind the session's model. It is refunded only when the switch
+        certainly did not happen: a lost response may hide one that did.
+        """
         current = self._effective_model(run)
-        for candidate in self._fallback_candidates(run, failure):
+        candidates = self._fallback_candidates(run, failure)
+        run.fallback_ruled_out |= self._ruled_out_by(run, failure)
+        for candidate in candidates:
+            if run.fallbacks_used >= MAX_FALLBACKS_PER_RUN:
+                break
+            run.fallbacks_used += 1
             try:
                 await self.switch_run_model(run.run_id, candidate)
             except (ValueError, httpx.HTTPError) as exc:
+                if _certainly_not_applied(exc):
+                    run.fallbacks_used -= 1
                 self._record(
                     run,
                     "turn.fallback_refused",
@@ -4544,7 +4592,6 @@ class OpenCodeController:
                 )
                 continue
             run.retry_fallback_used = True
-            run.fallbacks_used += 1
             run.retry_history.append(f"switched to fallback model {candidate}")
             self._record(
                 run,

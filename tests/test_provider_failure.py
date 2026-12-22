@@ -707,13 +707,14 @@ async def test_run_agent_gives_the_run_its_own_chain(
         state_path=tmp_path / "state" / "runs.db",
         allowed_models=[MODEL, FALLBACK],
     )
-    created = iter(["ses_a", "ses_b"])
+    created: list[str] = []
 
     async def request(method: str, path: str, **kwargs: Any) -> httpx.Response:  # noqa: ANN401
         del kwargs
+        created.append(f"ses_{len(created)}")
         return httpx.Response(
             200,
-            json={"data": {"id": next(created)}},
+            json={"data": {"id": created[-1]}},
             request=httpx.Request(method, f"http://127.0.0.1:1{path}"),
         )
 
@@ -738,6 +739,61 @@ async def test_run_agent_gives_the_run_its_own_chain(
         )
     )
     assert refused["ok"] is False
+    assert "not allowed" in refused["error"]
+    assert len(created) == 2  # refused before a session was created
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_never_returns_to_what_already_failed(tmp_path: Path) -> None:
+    """A chain listing the starting model, or its provider, moves on instead."""
+    third = "vendor/third-model"
+    session = Session(QUOTA_ERROR, [QUOTA_ERROR, None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK, third))
+    same_provider = f"{MODEL.partition('/')[0]}/other-model"
+    run.fallback_models = (MODEL, same_provider, FALLBACK, third)
+    await _drive(controller, run, lambda: run.phase in {"failed", "completed"})
+    assert run.phase == "completed"
+    assert run.model == third
+    # What was ruled out outlasts a restart, like the switches used.
+    controller._persist(run)
+    restarted = OpenCodeController(
+        "opencode", MODEL, state_path=tmp_path / "state.sqlite3"
+    )
+    saved = restarted._runs[run.run_id]
+    assert {MODEL, FALLBACK} <= saved.fallback_ruled_out
+    assert saved.fallback_ruled_out == run.fallback_ruled_out
+    assert saved.fallbacks_used == 2
+
+
+def test_a_variant_of_the_failed_model_is_not_a_fallback(tmp_path: Path) -> None:
+    """Another reasoning effort of a rate-limited model shares its limit."""
+    session = Session(_rate_limit(None), [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    run.model = f"{MODEL}#max"
+    run.fallback_models = (MODEL, f"{MODEL}#high", FALLBACK)
+    failure = controller_module._TurnError(_rate_limit(None), "msg_1", None)
+    assert controller._fallback_candidates(run, failure) == [FALLBACK]
+
+
+@pytest.mark.parametrize(
+    ("error", "charged"),
+    [
+        (ValueError("run has an in-flight control"), 0),
+        (httpx.ConnectError("refused"), 0),
+        (httpx.ReadTimeout("response lost"), 1),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_switch_that_may_have_happened_uses_the_budget(
+    tmp_path: Path, error: Exception, charged: int
+) -> None:
+    """Only a switch that certainly did not happen is refunded."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
+    controller.switch_run_model = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    failure = controller_module._TurnError(QUOTA_ERROR, "msg_1", None)
+    assert await controller._switch_to_fallback(run, failure) is None
+    assert run.fallbacks_used == charged
 
 
 @pytest.mark.asyncio

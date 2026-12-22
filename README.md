@@ -242,15 +242,16 @@ such turns itself instead of ending the run.
   retry-after longer than 5 minutes (`_RETRY_MAX_DELAY_S`) is not waited for.
   A retry that succeeds ends the series; a later failure starts a new one.
 - **Fallback.** When the retries are used up, the run switches to the first
-  model of its fallback chain that is not the failing model and gets the
-  continuation once more. A used-up quota or an unroutable model
+  model of its fallback chain that has not failed in this run (in any variant)
+  and gets the continuation once more. A used-up quota or an unroutable model
   (`provider.go-limit`, quota and billing errors, `provider.no-route`,
   "Endpoint is unavailable") is not waited out: the run switches at once, and
   only to a model from another provider, since the same provider shares the
-  quota or route. The chain is the model policy's `fallback_models`
+  quota or route; later switches avoid that provider too. The chain is the model policy's `fallback_models`
   (`configure_models`), or the run's own `run_agent(fallback_models=...)`
   (comma-separated allowed models, or `none` for no fallback). A run switches
-  at most twice in all (`MAX_FALLBACKS_PER_RUN`); snapshots show
+  at most twice in all (`MAX_FALLBACKS_PER_RUN`), counting a switch whose
+  outcome is unknown because OpenCode's answer was lost; snapshots show
   `fallbacks_used` and any `fallback_models` of the run's own. The switch is
   recorded as `model.switched` and `turn.fallback`. Without a usable fallback
   the run ends as `failed` with the provider's reason.
