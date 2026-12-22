@@ -6825,7 +6825,7 @@ class OpenCodeController:
                     "run_id": run_id,
                     "status": run.phase,
                     "error": (
-                        f"OpenCode deletion failed: {_describe_error(exc)}; the run "
+                        f"deleting its sessions failed: {_describe_error(exc)}; the run "
                         "record is kept so the deletion can be repeated"
                     ),
                 }

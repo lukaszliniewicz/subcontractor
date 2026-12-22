@@ -234,6 +234,8 @@ def handle(  # noqa: C901, PLR0911, PLR0912
             }
             model.update(supportedReasoningEfforts=efforts, inputModalities=["text"])
             return {"data": [model], "nextCursor": None}, None
+        case "config/read":
+            return {"config": {"mcp_servers": {"mail": {"url": params["cwd"]}}}}, None
         case "account/rateLimits/read":
             return json.loads((HOME / "limits.json").read_text()), None
         case _:

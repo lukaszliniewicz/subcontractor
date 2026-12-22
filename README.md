@@ -393,7 +393,10 @@ the dashboard and deleted like any other. The differences:
 - `agent` is `plan` or `build`; OpenCode's other profiles do not exist there.
   `plan` runs in Codex's read-only sandbox and never asks. `build` may write in
   its working folder and asks before it does more, which shows as a permission
-  request. Codex's own configuration, instructions and MCP servers apply.
+  request. Codex's own configuration and instructions apply.
+- Runs do not get the MCP servers, apps and plugins of your Codex
+  configuration. The sandbox does not hold those: a `plan` run could send mail
+  with one, or start further runs through this service.
 - `subagents` is `none` or the default, and cannot be changed later.
 - A run stays where it started: its model can be switched, and falls back, only
   to another of Codex's models.

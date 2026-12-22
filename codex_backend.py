@@ -11,7 +11,9 @@ What a thread looks like as a session:
   (text, reasoning and tool calls in order) and, once it ends, an ``idle``
   message with the outcome. Turn IDs sort by time, so the messages' do too.
 * ``plan`` runs read-only and never asks. ``build`` may write in its folder and
-  asks before it does more; the question is a pending permission.
+  asks before it does more; the question is a pending permission. Neither gets
+  the MCP servers, apps and plugins of the user's own Codex: the sandbox does
+  not hold those, and this service may well be among them.
 * A prompt sent while a turn runs either steers it or waits here for its end.
   Waiting prompts are not saved: a restart of the service loses them.
 """
@@ -27,11 +29,14 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
 from codex_client import CodexClient, CodexError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 CODEX_PROVIDER = "codex"
 SESSION_PREFIX = "codex_"
@@ -313,13 +318,18 @@ class _Thread:
         self.turns.append(turn)
         return turn
 
-    def settings(self) -> dict[str, Any]:
-        """How Codex is to run this thread's agent."""
+    def settings(self, mcp_servers: Iterable[str]) -> dict[str, Any]:
+        """How Codex is to run this thread's agent, without ``mcp_servers``."""
         read_only = self.agent == "plan"
         settings: dict[str, Any] = {
             "cwd": self.directory,
             "sandbox": "read-only" if read_only else "workspace-write",
             "approvalPolicy": "never" if read_only else "on-request",
+        }
+        config: dict[str, Any] = {
+            "mcp_servers": {name: {"enabled": False} for name in mcp_servers},
+            "features.apps": False,
+            "features.plugins": False,
         }
         if self.model:
             settings["model"] = self.model
@@ -327,10 +337,9 @@ class _Thread:
             settings["developerInstructions"] = _PLAN_INSTRUCTIONS
         if self.subagents == "none":
             # The feature flag would take precedence over the setting.
-            settings["config"] = {
-                "agents.enabled": False,
-                "features.multi_agent_v2": False,
-            }
+            config["agents.enabled"] = False
+            config["features.multi_agent_v2"] = False
+        settings["config"] = config
         return settings
 
     def info(self) -> dict[str, Any]:
@@ -544,7 +553,7 @@ class CodexBackend:
             loaded=True,
             known=True,
         )
-        started = await self.client.call("thread/start", draft.settings())
+        started = await self.client.call("thread/start", await self._settings(draft))
         draft.id = str(_dict(started.get("thread"))["id"])
         self._threads[draft.id] = draft
         return draft.info()
@@ -630,10 +639,27 @@ class CodexBackend:
             *(item for item in turn.prompts if item["id"] != entry["id"]),
         ]
 
+    async def _settings(self, thread: _Thread) -> dict[str, Any]:
+        """Return the thread's settings, for the configuration of its folder."""
+        reply = await self._read(
+            "config/read", {"cwd": thread.directory, "includeLayers": False}
+        )
+        config = reply.get("config")
+        servers = _dict(config).get("mcp_servers", {})
+        if not isinstance(config, dict) or not isinstance(servers, dict | None):
+            # This must not pass for a configuration without servers.
+            error = {"message": "Codex's configuration has an unknown form"}
+            raise CodexError("config/read", error)
+        return thread.settings(_dict(servers))
+
     async def _resume(self, thread: _Thread) -> None:
         await self.client.call(
             "thread/resume",
-            {"threadId": thread.id, "excludeTurns": True, **thread.settings()},
+            {
+                "threadId": thread.id,
+                "excludeTurns": True,
+                **await self._settings(thread),
+            },
         )
         thread.loaded = True
 

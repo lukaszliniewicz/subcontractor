@@ -162,6 +162,26 @@ async def test_the_agent_decides_what_codex_may_do(lab: Lab) -> None:
     )
 
 
+@pytest.mark.asyncio
+async def test_runs_do_not_get_the_users_mcp_servers(lab: Lab) -> None:
+    """No sandbox holds those, and this service may be one of them."""
+    before = await lab.controller()
+    run = await _start(before, "say x", "plan")
+    await _finished(before, run)
+    await before.close()
+    controller = await lab.controller()
+    await controller.message(run.run_id, "say y", "queue")
+    await _finished(controller, controller._runs[run.run_id])
+    for method in ("thread/start", "thread/resume"):
+        (setup,) = lab.calls(method)
+        assert setup["config"] == {
+            "mcp_servers": {"mail": {"enabled": False}},
+            "features.apps": False,
+            "features.plugins": False,
+        }
+    assert lab.calls("config/read")[0]["cwd"] == "/tmp"
+
+
 @pytest.mark.parametrize(
     ("response", "decision"),
     [("once", "accept"), ("always", "acceptForSession"), ("reject", "decline")],
