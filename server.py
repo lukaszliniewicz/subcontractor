@@ -31,13 +31,14 @@ from dashboard import RunningDashboard, start_dashboard
 from model_policy import validate_model
 from operations import RunOperations
 from profile_store import ProfileStore
+from quota import QuotaUnavailableError, QuotaWindow, quota_report
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from typing import Any
 
 SERVER_NAME = "subcontractor"
-SERVER_VERSION = "0.9.0"
+SERVER_VERSION = "0.10.0"
 
 
 def _resolve_opencode_binary() -> str:
@@ -243,6 +244,8 @@ mcp = MCPServer(
         "applies. Manage the default, curated allowlist, fallbacks and access "
         "mode via configure_models; "
         "switch_agent_model changes an existing session for subsequent turns. "
+        "Before a batch or a long run, check_quota says whether the model's quota "
+        "allows it. "
         "Use find_paths for workdirs. Keep run IDs and activity cursors. "
         "Use run_agent(wait_s=0) if you can do useful work meanwhile. Otherwise use "
         "until='attention' to wait for a result or a decision instead of watching "
@@ -601,7 +604,7 @@ def _resolved_binary_path() -> str | None:
 async def doctor() -> str:
     """Check OpenCode startup and API access; show recent retained run failures.
 
-    This does not run inference or test current model-provider quota.
+    This does not run inference or read the model quota (see check_quota).
     """
     resolved_binary = await asyncio.to_thread(_resolved_binary_path)
 
@@ -940,6 +943,58 @@ async def find_models(query: str, provider: str = "", limit: int = 10) -> str:
             **found,
         }
     )
+
+
+@mcp.tool()
+async def check_quota(model: str = "") -> str:
+    """Check whether a model's quota allows new runs, before starting any.
+
+    Without ``model`` it checks the default one. ``status`` is ``available``,
+    ``used_up`` (with ``available_at`` and the fallback ``alternatives`` that
+    still work), ``not_reported`` (a free model or another provider) or
+    ``unknown``. ``go_quota`` gives the OpenCode Go figures: how much of the
+    rolling, weekly and monthly allowance is used, and when each resets. All
+    runs share it, so look before starting a batch or a long run. The figures
+    can be up to 30 seconds old.
+    """
+    wanted = model.strip() or controller.model_policy.default
+    try:
+        validate_model(wanted)
+    except ValueError as exc:
+        return json.dumps({"ok": False, "error": str(exc)})
+    free: frozenset[str] = frozenset()
+    try:
+        catalogue = await controller.model_catalogue()
+        free = await controller.free_models()
+    except Exception as exc:  # noqa: BLE001 - the quota is worth having without prices
+        logging.getLogger(__name__).warning(
+            "model prices unavailable: %s", type(exc).__name__
+        )
+    else:
+        name = wanted.partition("#")[0]
+        provider = name.partition("/")[0]
+        if name not in catalogue and any(
+            item.partition("/")[0] == provider for item in catalogue
+        ):
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"{provider} has no enabled model {name}; "
+                    "look it up with find_models",
+                }
+            )
+    quota: tuple[QuotaWindow, ...] | QuotaUnavailableError
+    try:
+        quota = await controller.go_quota()
+    except QuotaUnavailableError as exc:
+        quota = exc
+    report = quota_report(
+        wanted,
+        quota,
+        free_models=free,
+        fallbacks=controller.model_policy.fallbacks,
+    )
+    return json.dumps({"ok": True, **report})
 
 
 @mcp.tool()
