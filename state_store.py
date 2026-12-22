@@ -215,10 +215,20 @@ class RunStore:
                 )
 
     def expired_run_ids(
-        self, cutoff_timestamp: float, *, limit: int = 20, offset: int = 0
+        self,
+        cutoff_timestamp: float,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        database: tuple[str, str] | None = None,
     ) -> list[str]:
-        """Find old inactive rows; never select live or unconfirmed phases."""
+        """Find old inactive rows; never select live or unconfirmed phases.
+
+        ``database`` limits them to runs in one OpenCode database: its file,
+        and the file that rows naming none are in.
+        """
         cutoff = _sqlite_utc_cutoff(cutoff_timestamp)
+        file, unnamed = database or ("", "")
         with closing(self._connect()) as db:
             rows = cast(
                 "list[tuple[str]]",
@@ -226,8 +236,18 @@ class RunStore:
                     "SELECT run_id FROM runs WHERE updated_at < ? AND "
                     "(CASE WHEN json_valid(payload) THEN "
                     "json_extract(payload, '$.phase') END) IN (?, ?, ?, ?) "
+                    "AND (? OR (CASE WHEN json_valid(payload) THEN "
+                    "coalesce(json_extract(payload, '$.database'), ?) END) = ?) "
                     "ORDER BY updated_at ASC, run_id ASC LIMIT ? OFFSET ?",
-                    (cutoff, *_PRUNABLE_PHASES, limit, offset),
+                    (
+                        cutoff,
+                        *_PRUNABLE_PHASES,
+                        database is None,
+                        unnamed,
+                        file,
+                        limit,
+                        offset,
+                    ),
                 ).fetchall(),
             )
         return [run_id for (run_id,) in rows]

@@ -725,9 +725,13 @@ def _opencode_database(setting: str) -> str:
     ``OPENCODE_DB`` in the service's environment decides under either setting.
     A relative name is resolved in OpenCode's data folder, as OpenCode does.
     """
-    name = os.environ.get("OPENCODE_DB") or (
-        _SEPARATE_DATABASE if setting == DATABASE_SEPARATE else _SHARED_DATABASE
+    return _database_file(
+        os.environ.get("OPENCODE_DB")
+        or (_SEPARATE_DATABASE if setting == DATABASE_SEPARATE else _SHARED_DATABASE)
     )
+
+
+def _database_file(name: str) -> str:
     if name == ":memory:":
         return name
     data = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
@@ -1580,7 +1584,10 @@ class OpenCodeController:
         # must find the sessions of the runs in progress.
         self._database_setting_in_use = self.opencode_database
         self._database_in_use = _opencode_database(self.opencode_database)
-        self._usual_database = _opencode_database(DATABASE_SHARED)
+        # Where records that name no file are taken to be. OPENCODE_DB has no
+        # say: it may be newer than they are, and a run looked for in the wrong
+        # file seems to have lost its session, so retention would delete it.
+        self._usual_database = _database_file(_SHARED_DATABASE)
         self._usage = UsageLedger(self._store)
         self.model_policy = ModelPolicy(
             self._store,
@@ -2076,16 +2083,22 @@ class OpenCodeController:
         cutoff = time.time() - self.retention_days * 86_400
         deleted = 0
         async with self._prune_lock:
+            # Runs in another database stay, so they must not fill the batches.
+            in_reach = (self._database_in_use, self._usual_database)
             candidates = await asyncio.to_thread(
                 store.expired_run_ids,
                 cutoff,
                 limit=_PRUNE_BATCH_LIMIT,
                 offset=self._prune_scan_offset,
+                database=in_reach,
             )
             if not candidates and self._prune_scan_offset:
                 self._prune_scan_offset = 0
                 candidates = await asyncio.to_thread(
-                    store.expired_run_ids, cutoff, limit=_PRUNE_BATCH_LIMIT
+                    store.expired_run_ids,
+                    cutoff,
+                    limit=_PRUNE_BATCH_LIMIT,
+                    database=in_reach,
                 )
             # Advance past skipped candidates too: a handful of permanently
             # blocked sessions must not starve later eligible records.
@@ -4588,22 +4601,23 @@ class OpenCodeController:
     async def _learn_prices(self, run: RunState, failure: _TurnError) -> None:
         """Read the model list if a used-up quota makes free models matter.
 
-        The list is cached for a short while; a stale one is read again.
+        That quota may also have run out before an earlier switch. The list is
+        cached for a short while; a stale one is read again.
         """
-        provider = self._effective_model(run).partition("/")[0]
-        if not failure.quota_spent or not any(
-            item.partition("/")[0] == provider for item in self._fallback_chain(run)
+        spent = set(run.fallback_ruled_out)
+        if failure.quota_spent:
+            provider = self._effective_model(run).partition("/")[0]
+            spent.add(f"{provider}/{_PAID_MODELS}")
+        if not any(
+            f"{item.partition('/')[0]}/{_PAID_MODELS}" in spent
+            for item in self._fallback_chain(run)
         ):
             return
         try:
             await self.model_catalogue()
         except (httpx.HTTPError, RuntimeError, OSError, ValueError) as exc:
-            # Without current prices the provider's models all count as paid.
-            self._free_models = frozenset(
-                model
-                for model in self._free_models
-                if model.partition("/")[0] != provider
-            )
+            # Without current prices all models count as paid.
+            self._free_models = frozenset()
             logging.getLogger(__name__).warning(
                 "model prices unavailable: %s", _describe_error(exc)
             )
