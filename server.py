@@ -33,13 +33,13 @@ from controller import OpenCodeController, RunPhase, WaitUntil
 from dashboard import RunningDashboard, start_dashboard
 from model_policy import validate_model
 from operations import RunOperations
-from profile_rules import ALL_SERVERS, mcp_servers
+from profile_rules import mcp_servers, shares_prefix
 from profile_store import ProfileStore
 from quota import QuotaUnavailableError, QuotaWindow, quota_report
 
 if TYPE_CHECKING:
     import socket
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
     from typing import Any
 
 SERVER_NAME = "subcontractor"
@@ -1626,7 +1626,7 @@ async def create_profile(  # noqa: PLR0913 - explicit profile fields
 
     ``mcp`` names the MCP tools the profile may use, as "server" (all its
     tools) or "server/tool", where the tool may contain *, for example
-    ["pandatask/task_get", "pandatask/*_list"]. Server names are those in
+    ["tracker/get_task", "tracker/list_*"]. Server names are those in
     OpenCode's configuration. The agent looks the tools up when it needs them,
     so many of them do not fill its context. A read-only profile has none by
     default and needs its tools named: choose only ones that change nothing.
@@ -1660,15 +1660,15 @@ async def create_profile(  # noqa: PLR0913 - explicit profile fields
         sqlite3.Error,
     ) as exc:
         return json.dumps({"ok": False, "error": str(exc)})
-    return json.dumps({"ok": True, **result, **await _mcp_warning(mcp)})
+    return json.dumps({"ok": True, **result, **await _mcp_warning(result["mcp"])})
 
 
-async def _mcp_warning(access: list[str] | None) -> dict[str, str]:
+async def _mcp_warning(access: Sequence[str] | None) -> dict[str, str]:
     """Say so when a profile names an MCP server that OpenCode cannot offer.
 
     It is no error: the server may belong to one project, or be off for now.
     """
-    names = mcp_servers([item for item in access or () if item.strip() != ALL_SERVERS])
+    names = mcp_servers(access)
     if not names:
         return {}
     try:
@@ -1679,6 +1679,12 @@ async def _mcp_warning(access: list[str] | None) -> dict[str, str]:
         f"{name} is {known[name]}" if name in known else f"no server is named {name}"
         for name in names
         if known.get(name) != "connected"
+    ]
+    problems += [
+        f"rules for {name} can also match tools of {other}"
+        for name in names
+        for other in known
+        if other not in names and shares_prefix(name, other)
     ]
     if not problems:
         return {}
@@ -1739,7 +1745,7 @@ async def update_profile(  # noqa: PLR0913 - explicit optional profile fields
         sqlite3.Error,
     ) as exc:
         return json.dumps({"ok": False, "error": str(exc)})
-    return json.dumps({"ok": True, **result, **await _mcp_warning(mcp)})
+    return json.dumps({"ok": True, **result, **await _mcp_warning(result["mcp"])})
 
 
 @mcp.tool()

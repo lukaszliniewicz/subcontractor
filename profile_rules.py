@@ -4,7 +4,10 @@ OpenCode offers MCP tools in one of two ways. While a profile may use
 ``execute``, it gets that one tool and finds the MCP tools it needs from there.
 Without ``execute``, OpenCode sends the full definition of every MCP tool the
 profile is not denied, with every request. A profile must therefore never deny
-``execute`` alone: the rules here deny everything and then allow by name.
+``execute`` alone.
+
+These rules follow those of OpenCode's configuration and override them, so a
+rule here should not touch more than it has to.
 """
 
 from __future__ import annotations
@@ -25,10 +28,22 @@ _TOOL = re.compile(r"[A-Za-z0-9_.*-]{1,128}")
 # OpenCode names a tool's permission <server>_<tool>, with these replaced.
 _UNSAFE = re.compile(r"[^A-Za-z0-9_*-]")
 
+# OpenCode's own permissions that look like <server>_<tool>, up to the first _.
+_BUILT_IN = frozenset(
+    {
+        "artifact",
+        "automation",
+        "doom",
+        "external",
+        "generate",
+        "machine",
+        "opencode",
+    }
+)
+
 # Everything else is denied, which includes the tools OpenCode has besides the
 # usual ones, such as starting sessions, scheduling and generating images.
 _READING = ("read", "grep", "glob", "webfetch", "websearch", "question")
-_WRITING = ("edit", "shell", "skill")
 # "* allow" in OpenCode's defaults is followed by these; so is ours.
 _SECRET_FILES = (
     ("*.env", "ask"),
@@ -49,15 +64,18 @@ def _split(entry: str) -> tuple[str, str | None]:
     """Split ``server`` or ``server/tool``; None stands for the whole server."""
     server, separator, tool = entry.partition("/")
     server, tool = server.strip(), tool.strip()
-    if _SERVER.fullmatch(server) is None or (
-        separator and _TOOL.fullmatch(tool) is None
+    if (
+        _SERVER.fullmatch(server) is None
+        or _UNSAFE.sub("_", server).partition("_")[0] in _BUILT_IN
+        or (separator and _TOOL.fullmatch(tool) is None)
     ):
         message = (
             f"not an MCP server or tool: {entry[:80]!r}; use 'server' or "
             "'server/tool', where the tool may contain *"
         )
         raise ValueError(message)
-    return server, None if not tool.strip("*") else tool
+    # "*_*" names nothing either.
+    return server, tool if tool.strip("*_.-") else None
 
 
 def normalise_mcp(value: object, *, read_only: bool) -> list[str] | None:
@@ -77,12 +95,12 @@ def normalise_mcp(value: object, *, read_only: bool) -> list[str] | None:
     if len(items) > MAX_MCP_ENTRIES:
         message = f"at most {MAX_MCP_ENTRIES} mcp entries may be given"
         raise ValueError(message)
-    if ALL_SERVERS in items and not read_only:
-        return None
+    entries = {_split(item) for item in items if item != ALL_SERVERS}
     if ALL_SERVERS in items:
+        if not read_only:
+            return None
         whole = ALL_SERVERS
     else:
-        entries = {_split(item) for item in items}
         servers = {server for server, tool in entries if tool is None}
         whole = min(servers, default=None)
         if whole is None or not read_only:
@@ -100,15 +118,22 @@ def normalise_mcp(value: object, *, read_only: bool) -> list[str] | None:
 
 
 def mcp_servers(mcp: Sequence[str] | None) -> list[str]:
-    """Names of the servers a profile's MCP access mentions."""
+    """Names of the servers that a normalised choice mentions."""
     return sorted({_split(entry)[0] for entry in mcp or ()})
 
 
+def shares_prefix(server: str, other: str) -> bool:
+    """Whether a rule for one server's tools can match those of another.
+
+    The tools of ``docs`` and ``docs_old`` all have names that begin with
+    ``docs_``, and a rule sees nothing but the name.
+    """
+    return _UNSAFE.sub("_", other).startswith(_UNSAFE.sub("_", f"{server}_"))
+
+
 def _mcp_rules(mcp: Sequence[str]) -> list[Rule]:
-    """Allow the chosen tools, found and called through ``execute``."""
-    if not mcp:
-        return []
-    rules = [Rule("execute", "*", "allow")]
+    """Allow the chosen tools and their servers' resources."""
+    rules: list[Rule] = []
     for entry in mcp:
         server, tool = _split(entry)
         name = _UNSAFE.sub("_", f"{server}_{tool or '*'}")
@@ -124,17 +149,25 @@ def _mcp_rules(mcp: Sequence[str]) -> list[Rule]:
 
 def permission_rules(*, read_only: bool, mcp: Sequence[str] | None) -> list[Rule]:
     """Rules for a profile; ``[]`` leaves OpenCode's normal permissions."""
-    if not read_only and mcp is None:
-        return []
-    actions = _READING if read_only else (*_READING, *_WRITING)
-    # A child session follows its own agent's rules, so a general-purpose
-    # subagent could edit on a read-only profile's behalf.
-    subagents = READ_ONLY_SUBAGENTS if read_only else ("*",)
+    chosen = _mcp_rules(mcp or ())
+    if not read_only:
+        if mcp is None:
+            return []
+        # The name of every MCP tool has a _. Denying those leaves the rules for
+        # files, shell, web and execute as OpenCode's configuration has them.
+        return [
+            Rule("*_*", "*", "deny"),
+            Rule("external_directory", "*", "allow"),
+            *chosen,
+        ]
     return [
         Rule("*", "*", "deny"),
-        *(Rule(action, "*", "allow") for action in actions),
+        *(Rule(action, "*", "allow") for action in _READING),
         *(Rule("read", resource, effect) for resource, effect in _SECRET_FILES),
         Rule("external_directory", "*", "allow"),
-        *(Rule("subagent", name, "allow") for name in subagents),
-        *_mcp_rules(mcp or ()),
+        # A child session follows its own agent's rules, so a general-purpose
+        # subagent could edit on this profile's behalf.
+        *(Rule("subagent", name, "allow") for name in READ_ONLY_SUBAGENTS),
+        *([Rule("execute", "*", "allow")] if chosen else []),
+        *chosen,
     ]

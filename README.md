@@ -766,9 +766,10 @@ revision and SHA-256 ownership tracking in a private manifest
 that share the profile directory serialise changes through an advisory lock
 file. The
 default `create_profile` is a **primary read-only profile**: it can read and
-search files and the web, ask questions and start OpenCode's read-only
-`explore` subagent, and everything else is denied. A general-purpose subagent
-could edit files on its behalf.
+search files and the web, ask questions and start OpenCode's `explore`
+subagent, and everything else is denied. A general-purpose subagent could edit
+files on its behalf. OpenCode's own rules let `explore` run shell commands; deny
+`shell` for that agent in OpenCode's configuration if it must not.
 Runs of read-only profiles written before this rule existed get the same
 limit at launch unless `subagents` is set explicitly. Setting `read_only=false` explicitly lets the
 profile use the normal OpenCode permissions for implementation tasks; it
@@ -794,7 +795,7 @@ tools a profile may use. An entry is a server as named in OpenCode's
 configuration, or `server/tool`, where the tool may contain `*`:
 
 ```json
-{"mcp": ["pandatask/task_get", "pandatask/*_list", "docs-search/query"]}
+{"mcp": ["tracker/get_task", "tracker/list_*", "docs-search/query"]}
 ```
 
 | `mcp` | `read_only=true` (default) | `read_only=false` |
@@ -811,14 +812,21 @@ configuration, or `server/tool`, where the tool may contain `*`:
   full. It gets the instructions and resources of the named servers only.
 - A read-only profile needs its tools named because a whole server usually has
   tools that change things, and OpenCode does not tell this service which. The
-  names are taken as given: choose tools that only read.
+  names are taken as given: choose tools that only read, and mind what a `*`
+  covers.
 - Scripts run by `execute` can also send web requests, including `POST`, to any
-  address `webfetch` may open. A profile without MCP tools has no `execute`.
-- With `mcp` set, a profile with `read_only=false` keeps the file, shell, web,
-  skill and subagent tools. OpenCode's other tools, such as those for sessions,
-  schedules and images, are left out. A subagent follows its own agent's rules.
-- The result carries a `warning` when OpenCode has no such server, or it is not
-  connected.
+  address `webfetch` may open. A read-only profile without MCP tools has no
+  `execute`.
+- With `mcp` set, a profile with `read_only=false` keeps its file, shell, web,
+  skill and subagent tools. OpenCode's own tools for sessions, schedules and
+  images are left out. A subagent follows its own agent's rules.
+- The result carries a `warning` when OpenCode has no such server, when it is
+  not connected, or when another server's tools have names that match too.
+
+A profile's rules come after those in `opencode.json` and override them. A
+read-only profile therefore reads every file except `.env` ones without asking,
+even where your configuration denies it. A profile with `read_only=false` and
+`mcp` overrides your rules for MCP tools and `external_directory`, and no others.
 
 Before version 0.12.0, a read-only profile denied `edit`, `shell` and `execute`
 and nothing else. Without `execute`, OpenCode puts the definition of every MCP
@@ -826,7 +834,9 @@ tool into every request, and those tools could be called. With many servers,
 such runs start with most of their context window used and compact again and
 again. The service rewrites these profiles when it starts. One that is reserved
 by a run stays as it is and is logged; `list_profiles` shows it as `outdated`,
-and any `update_profile` call renews it once the reservation is gone.
+and any `update_profile` call renews it once the reservation is gone. If several
+services share the profile directory, upgrade them together: an older one drops
+the `mcp` choice of a profile it updates.
 
 For code work, prefer `plan` to investigate and `build` to implement.
 Use separate Git worktrees for concurrent writers to the same repository,

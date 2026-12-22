@@ -713,7 +713,12 @@ class ProfileStore:
                 "mcp": access,
             }
             self._transition(identifier, None, record, None, content)
-            return {"name": identifier, "revision": 1, "managed": True}
+            return {
+                "name": identifier,
+                "revision": 1,
+                "mcp": access,
+                "managed": True,
+            }
 
     def update(  # noqa: PLR0913 - explicit optional update fields
         self,
@@ -775,6 +780,7 @@ class ProfileStore:
             return {
                 "name": identifier,
                 "revision": changed["revision"],
+                "mcp": access,
                 "managed": True,
             }
 

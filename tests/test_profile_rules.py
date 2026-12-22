@@ -152,12 +152,26 @@ def test_named_tools_are_allowed_and_nothing_else_of_their_server(
 def test_writing_profile_can_be_limited_to_chosen_servers(tmp_path: Path) -> None:
     """It keeps its working tools, but only the named servers."""
     document = _document(tmp_path, read_only=False, mcp=["my.docs", "mail/get_*"])
-    allowed = ("edit", "shell", "skill", "read", "execute", "my_docs_anything")
-    assert {_effect(document, name) for name in allowed} == {"allow"}
-    assert _effect(document, "subagent", "general") == "allow"
-    assert _effect(document, "mail_get_message") == "allow"
-    assert _effect(document, "mail_send_message") == "deny"
-    assert _effect(document, "other_anything") == "deny"
+    expected = {
+        "my_docs_anything": "allow",
+        "mail_get_message": "allow",
+        "mail_send_message": "deny",
+        "other_anything": "deny",
+        "external_directory": "allow",
+        "opencode_session_create": "deny",
+    }
+    assert {name: _effect(document, name) for name in expected} == expected
+
+
+@pytest.mark.parametrize("mcp", [[], ["mail"]])
+def test_limiting_mcp_does_not_lift_other_restrictions(
+    tmp_path: Path, mcp: list[str]
+) -> None:
+    """A profile's rules override opencode.json, so they must say no more."""
+    document = _document(tmp_path, read_only=False, mcp=mcp)
+    ruled = [json.loads(action) for action, _, _ in _RULE.findall(document)]
+    for action in ("edit", "shell", "read", "skill", "subagent", "webfetch", "execute"):
+        assert not any(fnmatchcase(action, pattern) for pattern in ruled)
 
 
 def test_writing_profile_without_a_choice_keeps_normal_permissions(
@@ -167,12 +181,11 @@ def test_writing_profile_without_a_choice_keeps_normal_permissions(
     assert "permissions:" not in _document(tmp_path, read_only=False)
 
 
-def test_writing_profile_without_mcp_has_no_execute(tmp_path: Path) -> None:
+def test_writing_profile_can_have_no_mcp_tools(tmp_path: Path) -> None:
     """An empty list means no MCP access at all."""
     document = _document(tmp_path, read_only=False, mcp=[])
-    assert _effect(document, "execute") == "deny"
     assert _effect(document, "mail_get_message") == "deny"
-    assert _effect(document, "shell", "make") == "allow"
+    assert _effect(document, "opencode_read_mcp_resource", "mail:x") == "deny"
 
 
 @pytest.mark.parametrize(
@@ -193,7 +206,9 @@ def test_mcp_choice_is_normalised(
     assert normalise_mcp(value, read_only=read_only) == expected
 
 
-@pytest.mark.parametrize("value", [["a"], ["a/*"], ["a/**"], ["*"], ["b/x", "a"]])
+@pytest.mark.parametrize(
+    "value", [["a"], ["a/*"], ["a/**"], ["a/*_*"], ["*"], ["b/x", "a"]]
+)
 def test_read_only_profile_must_name_its_tools(value: list[str]) -> None:
     """All tools of a server may include ones that change things."""
     with pytest.raises(ValueError, match="read-only profile cannot have all tools"):
@@ -202,7 +217,13 @@ def test_read_only_profile_must_name_its_tools(value: list[str]) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["a", [1], [""], ["/x"], ["a/"], ["*/x"], ["a?/x"], ["a/x y"], ["a/b/c"], ["a\nb"]],
+    [
+        *("a", [1], [""], ["/x"], ["a/"], ["*/x"], ["a?/x"], ["a/x y"], ["a/b/c"]),
+        *(["a\nb"], ["*", ""], ["*", "bad name!"]),
+        # These would match OpenCode's own permissions.
+        *(["opencode/*_mcp_resource"], ["external/directory"], ["generate/image"]),
+        *(["machine/forward"], ["opencode.session/create"]),
+    ],
 )
 def test_malformed_mcp_entries_are_refused(value: object) -> None:
     """Nothing that could widen a rule or break the file gets through."""
@@ -364,6 +385,19 @@ async def test_create_profile_warns_about_servers_it_cannot_find(
 
 
 @pytest.mark.asyncio
+async def test_create_profile_warns_when_a_rule_reaches_another_server(
+    server: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The tools of docs and docs_old all have names that begin with docs_."""
+    reply = _servers(docs="connected", docs_old="connected", documents="connected")
+    result = await _create(
+        server, monkeypatch, tmp_path, reply, read_only=False, mcp=["docs"]
+    )
+    assert "rules for docs can also match tools of docs_old" in result["warning"]
+    assert "tools of documents" not in result["warning"]
+
+
+@pytest.mark.asyncio
 async def test_create_profile_is_quiet_when_all_is_well(
     server: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -379,6 +413,7 @@ async def test_create_profile_is_quiet_when_all_is_well(
         "ok": True,
         "name": "mcp-probe",
         "revision": 1,
+        "mcp": ["mail/get_*"],
         "managed": True,
     }
 
