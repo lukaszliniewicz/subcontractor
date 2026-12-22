@@ -23,6 +23,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import uvicorn
 from mcp.server.mcpserver import MCPServer
 
 from child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
@@ -35,11 +36,15 @@ from profile_store import ProfileStore
 from quota import QuotaUnavailableError, QuotaWindow, quota_report
 
 if TYPE_CHECKING:
+    import socket
     from collections.abc import AsyncGenerator
     from typing import Any
 
 SERVER_NAME = "subcontractor"
-SERVER_VERSION = "0.11.0"
+SERVER_VERSION = "0.11.1"
+
+# How long open connections may delay a stop.
+_DRAIN_TIMEOUT_S = 3
 
 
 def _resolve_opencode_binary() -> str:
@@ -1850,6 +1855,20 @@ async def delete_profile(
     return json.dumps({"ok": True, **result})
 
 
+class _HttpServer(uvicorn.Server):
+    """An HTTP server that stops although clients keep streams open.
+
+    An MCP client may hold a stream of change notices open for as long as it is
+    connected. uvicorn by default waits for that without limit, and the clean-up
+    in ``_controller_lifespan`` runs only after the wait.
+    """
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        """Let waiting tool calls answer before their connections are closed."""
+        controller.begin_closing()
+        await super().shutdown(sockets)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse arguments and run the MCP server on the selected transport."""
     parser = argparse.ArgumentParser(description="Subcontractor MCP server")
@@ -1871,12 +1890,14 @@ def main(argv: list[str] | None = None) -> None:
     else:
         # Stateless single-exchange HTTP: matches spec 2026-07-28 core and
         # works behind round-robin gateways / ChatGPT connectors.
-        mcp.run(
-            transport="streamable-http",
+        config = uvicorn.Config(
+            mcp.streamable_http_app(stateless_http=True, host=args.host),
             host=args.host,
             port=args.port,
-            stateless_http=True,
+            log_level=mcp.settings.log_level.lower(),
+            timeout_graceful_shutdown=_DRAIN_TIMEOUT_S,
         )
+        asyncio.run(_HttpServer(config).serve())
 
 
 if __name__ == "__main__":

@@ -190,3 +190,25 @@ async def test_attention_wait_returns_cleanly_on_service_close(
     result = await asyncio.wait_for(pending, timeout=1)
     assert result["status"] == "running"
     assert result["wait_reason"] == "service_closing"
+
+
+@pytest.mark.asyncio
+async def test_activity_wait_returns_as_soon_as_the_service_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, run = _running(tmp_path)
+    entered = asyncio.Event()
+
+    async def refresh(_run: RunState, _budget: float) -> bool:
+        assert not entered.is_set(), "a closing service must not ask OpenCode again"
+        _run.last_poll_at = asyncio.get_running_loop().time()
+        entered.set()
+        return True
+
+    monkeypatch.setattr(controller, "_bounded_poll", refresh)
+    pending = asyncio.create_task(controller.wait(run.run_id, wait_seconds=30))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    controller.begin_closing()
+    result = await asyncio.wait_for(pending, timeout=1)
+    assert result["status"] == "running"
+    await controller.close()

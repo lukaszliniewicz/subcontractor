@@ -661,6 +661,8 @@ and keep test and development syncs apart from it, for example by setting
 A restart stops the OpenCode backend, so runs in flight come back as
 `interrupted` until the liveness monitor or `recover_run` resumes them (see
 [Durable runs and restart semantics](#durable-runs-and-restart-semantics)).
+Waiting calls return at once, and connections still open after three seconds
+are closed, so a stop takes a few seconds.
 
 1. Run the checks above on the new version.
 2. Wait until `list_runs` shows no active run, or ask the orchestrators that
