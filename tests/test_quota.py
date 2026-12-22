@@ -114,11 +114,11 @@ async def test_the_default_model_has_quota_left(check: Any) -> None:  # noqa: AN
     reply = await check(OpenCode(_limits()))
     assert reply["ok"] is True
     assert (reply["model"], reply["status"]) == (PAID, "available")
-    rolling = reply["go_quota"]["rolling"]
+    rolling = reply["quota"]["rolling"]
     assert (rolling["used_percent"], rolling["limited"]) == (34, False)
     assert rolling["resets_in_min"] == 60
     assert rolling["resets_at"].endswith("+00:00")
-    assert list(reply["go_quota"]) == ["rolling", "weekly", "monthly"]
+    assert list(reply["quota"]) == ["rolling", "weekly", "monthly"]
     # Whose account it is, is none of the callers' business.
     assert "secret" not in json.dumps(reply).lower()
 
@@ -132,11 +132,12 @@ async def test_a_used_up_quota_names_what_still_works(check: Any) -> None:  # no
     )
     reply = await check(OpenCode(limits), OTHER_PAID)
     assert reply["status"] == "used_up"
-    assert reply["available_at"] == reply["go_quota"]["monthly"]["resets_at"]
+    assert reply["available_at"] == reply["quota"]["monthly"]["resets_at"]
     assert reply["alternatives"] == [FREE, ELSEWHERE]
     assert "switches to the first alternative" in reply["note"]
 
-    reply = await check(OpenCode(limits), fallbacks=(OTHER_PAID,))
+    # Nor can a run move to Codex.
+    reply = await check(OpenCode(limits), fallbacks=(OTHER_PAID, "codex/model"))
     assert reply["alternatives"] == []
     assert "would fail" in reply["note"]
 
@@ -177,8 +178,8 @@ async def test_missing_figures_are_explained(
 ) -> None:
     reply = await check(OpenCode(limits, status))
     assert (reply["ok"], reply["status"]) == (True, "unknown")
-    assert reply["go_quota"] is None
-    assert reason in reply["go_quota_unavailable"]
+    assert reply["quota"] is None
+    assert reason in reply["quota_unavailable"]
 
 
 @pytest.mark.parametrize(
@@ -214,7 +215,7 @@ async def test_without_prices_a_go_model_may_be_a_free_one(
     opencode.prices = None
     reply = await check(opencode, FREE)
     assert (reply["ok"], reply["status"]) == (True, "unknown")
-    assert reply["go_quota"]["rolling"]["used_percent"] == 99
+    assert reply["quota"]["rolling"]["used_percent"] == 99
     assert "may be a free model" in reply["note"]
     assert (await check(opencode, ELSEWHERE))["status"] == "not_reported"
 

@@ -315,6 +315,13 @@ class RunOperations:
         except Exception as exc:  # noqa: BLE001 - MCP boundary
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    async def set_codex(self, value: object) -> dict[str, Any]:
+        """Turn runs in Codex on or off."""
+        try:
+            return await self.controller.set_codex(value)
+        except Exception as exc:  # noqa: BLE001 - MCP boundary
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     def _read_only_profile(self, agent: str) -> bool:
         try:
             return bool(self.profile_store.get(agent)["read_only"])

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, cast
 from mcp.server.mcpserver import MCPServer
 
 from child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
+from codex_backend import is_codex_model
 from controller import OpenCodeController, RunPhase, WaitUntil
 from dashboard import RunningDashboard, start_dashboard
 from model_policy import validate_model
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 SERVER_NAME = "subcontractor"
-SERVER_VERSION = "0.10.0"
+SERVER_VERSION = "0.11.0"
 
 
 def _resolve_opencode_binary() -> str:
@@ -235,13 +236,15 @@ mcp = MCPServer(
     version=SERVER_VERSION,
     lifespan=_controller_lifespan,
     instructions=(
-        "Controls durable OpenCode agent sessions for multiple orchestrators. "
+        "Controls durable agent sessions, in OpenCode and optionally Codex, for "
+        "multiple orchestrators. "
         "Start with doctor, list_models and list_agents. Choose a primary agent: "
         "plan for read-only analysis, build for implementation, or a specialised "
         "profile for its documented purpose. To use a specific model, look up "
         "its exact ID with find_models (e.g. find_models('kimi k3')) and pass "
         "it as run_agent(model=...); otherwise the profile model or default "
-        "applies. Manage the default, curated allowlist, fallbacks and access "
+        "applies. Models named codex/... run in Codex, with the agents plan and "
+        "build only. Manage the default, curated allowlist, fallbacks and access "
         "mode via configure_models; "
         "switch_agent_model changes an existing session for subsequent turns. "
         "Before a batch or a long run, check_quota says whether the model's quota "
@@ -294,6 +297,7 @@ controller = OpenCodeController(
     allowed_models=_initial_models(),
     model_ceiling=_host_model_ceiling(),
     model_access=MODEL_ACCESS,
+    codex_binary=os.environ.get("OPENCODE_SUBAGENTS_CODEX_BIN", "codex"),
 )
 
 
@@ -952,10 +956,11 @@ async def check_quota(model: str = "") -> str:
     Without ``model`` it checks the default one. ``status`` is ``available``,
     ``used_up`` (with ``available_at`` and the fallback ``alternatives`` that
     still work), ``not_reported`` (a free model or another provider) or
-    ``unknown``. ``go_quota`` gives the OpenCode Go figures: how much of the
-    rolling, weekly and monthly allowance is used, and when each resets. All
-    runs share it, so look before starting a batch or a long run. The figures
-    can be up to 30 seconds old.
+    ``unknown``. ``quota`` gives the figures of the subscription named in
+    ``quota_of`` (OpenCode Go, or Codex for its models): how much of each
+    period's allowance is used, and when it resets. All runs share it, so look
+    before starting a batch or a long run. The figures can be up to 30 seconds
+    old.
     """
     try:
         # As at a launch, so that this never clears what a launch refuses.
@@ -975,13 +980,17 @@ async def check_quota(model: str = "") -> str:
             return json.dumps(
                 {
                     "ok": False,
-                    "error": f"OpenCode has no enabled model {name}; "
+                    "error": f"there is no enabled model {name}; "
                     "look it up with find_models",
                 }
             )
     quota: tuple[QuotaWindow, ...] | QuotaUnavailableError
     try:
-        quota = await controller.go_quota()
+        quota = await (
+            controller.codex_quota()
+            if is_codex_model(wanted)
+            else controller.go_quota()
+        )
     except QuotaUnavailableError as exc:
         quota = exc
     report = quota_report(
@@ -1053,7 +1062,7 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     subagents: str = "inherit",
     fallback_models: str | None = None,
 ) -> str:
-    """Start a durable OpenCode agent run and wait briefly for useful progress.
+    """Start a durable agent run and wait briefly for useful progress.
 
     Returns JSON with a stable ``run_id``. If the agent completes within ``wait_s``
     (default 42s, max 50s), the response includes ``output_text``. Otherwise it
@@ -1072,6 +1081,10 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     them, ``ask`` makes each one a permission request, ``all`` allows any, and
     comma-separated names (``"explore,general"``) allow only those. Change it
     later with set_agent_subagents.
+
+    A ``codex/...`` model runs in Codex: ``agent`` must be ``plan`` (read-only)
+    or ``build``, ``subagents`` can only be forbidden, and fallback models must
+    be Codex's too.
 
     ``fallback_models`` (comma-separated allowed model IDs, or ``none``)
     replaces the service's fallback chain for this run. A run switches model
@@ -1299,6 +1312,8 @@ async def configure_service(
     compaction_model: str | None = None,
     stall_minutes: int | None = None,
     opencode_database: str | None = None,
+    *,
+    codex: bool | None = None,
 ) -> str:
     """Read or change service settings; omit every argument to read them.
 
@@ -1325,6 +1340,11 @@ async def configure_service(
     its own provider sign-ins (the result says how). Applies from the next
     service restart; existing runs stay behind, readable but not continuable.
 
+    ``codex`` (default false): offer the models of the Codex CLI installed
+    here, as ``codex/<model>#<effort>``. Runs on them use the account Codex is
+    signed in to. Applies at once; the models still need to be allowed with
+    configure_models.
+
     Settings are saved and outlast restarts.
     """
     operations = _operations()
@@ -1337,6 +1357,8 @@ async def configure_service(
         result = await operations.set_stall_minutes(stall_minutes)
     if result.get("ok") and opencode_database is not None:
         result = await operations.set_opencode_database(opencode_database)
+    if result.get("ok") and codex is not None:
+        result = await operations.set_codex(codex)
     if result.get("ok"):
         result = {**result, **controller.service_settings()}
     return json.dumps(result)

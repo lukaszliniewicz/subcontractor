@@ -35,6 +35,18 @@ from child_agents import (
     subagent_rules,
     subagents_payload,
 )
+from codex_backend import (
+    CODEX_AGENTS,
+    CODEX_PROVIDER,
+    CODEX_SUBAGENT_SETTINGS,
+    CodexBackend,
+    handles,
+    is_codex_model,
+    is_codex_refusal,
+    is_codex_session,
+    is_installed,
+)
+from codex_client import CodexError
 from model_policy import ModelPolicy, model_body, validate_model
 from observability import (
     CapacityObservation,
@@ -45,7 +57,12 @@ from observability import (
     RunObservation,
     ServiceObservation,
 )
-from quota import QuotaUnavailableError, QuotaWindow, read_go_quota
+from quota import (
+    QuotaUnavailableError,
+    QuotaWindow,
+    read_codex_quota,
+    read_go_quota,
+)
 from state_store import RunStore
 from usage import Sums, UsageLedger, parse_session_usage, run_sums
 
@@ -105,6 +122,8 @@ _DATABASES = frozenset({DATABASE_SHARED, DATABASE_SEPARATE})
 # its own XDG_DATA_HOME stays away from this file.
 _SEPARATE_DATABASE = "subcontractor.db"
 _SHARED_DATABASE = "opencode.db"
+# What a run's record names instead of a file when its session is in Codex.
+_CODEX_DATABASE = "codex"
 # Saved runs whose sessions are where a version without that setting would look
 # are version 1. Others are version 2, which such a version skips: it would
 # take "session not found" for a deletion, or forget which file they are in.
@@ -180,6 +199,8 @@ _PRUNE_INTERVAL_S = 3600.0
 _PRUNE_BATCH_LIMIT = 20
 _PRUNE_INSPECT_CONCURRENCY = 8
 _PRUNE_OPENCODE_TIMEOUT_S = 60.0
+# Codex needs several seconds for each session.
+_PRUNE_CODEX_TIMEOUT_S = 240.0
 _PRUNABLE_PHASES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 # Phases in which a run is still live: polled by the monitor, holding its
 # concurrency slot and its profile.
@@ -717,6 +738,8 @@ def _free_port() -> int:
 def _describe_error(exc: BaseException) -> str:
     """Name an exception even when its message is empty, as httpx timeouts are."""
     if isinstance(exc, httpx.HTTPStatusError):
+        if is_codex_refusal(exc):
+            return str(exc)
         return f"HTTPStatusError: HTTP {exc.response.status_code}"
     detail = str(exc).strip()
     return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
@@ -1305,6 +1328,13 @@ def _saved_ids(value: object) -> set[str]:
     }
 
 
+def _prune_limit_s(run: RunState) -> float:
+    """How long deleting a run's sessions may take."""
+    if is_codex_session(run.session_id):
+        return _PRUNE_CODEX_TIMEOUT_S
+    return _PRUNE_OPENCODE_TIMEOUT_S
+
+
 def _certainly_not_applied(exc: ValueError | httpx.HTTPError) -> bool:
     """Whether a failed request to OpenCode provably changed nothing there.
 
@@ -1437,6 +1467,8 @@ class RunState:
     seen_message_ids: set[str] = field(default_factory=set)
     assistant_texts: dict[str, str] = field(default_factory=dict)
     tool_states: dict[str, str] = field(default_factory=dict)
+    # The last assistant message at the previous poll; not saved.
+    newest_assistant: str = ""
     last_output_message_id: str | None = None
     model: str | None = None
     profile_use: ProfileUse | None = field(default=None, repr=False)
@@ -1570,6 +1602,7 @@ class OpenCodeController:
         model_access: str = "allowlist",
         catalogue_ttl_s: float = 60.0,
         catalogue_settle_s: float = 3.0,
+        codex_binary: str = "codex",
     ) -> None:
         if not math.isfinite(monitor_interval_s) or monitor_interval_s <= 0:
             message = "monitor_interval_s must be a positive finite number"
@@ -1599,6 +1632,7 @@ class OpenCodeController:
         self.max_concurrent_runs = max_concurrent_runs
         self.compaction_model = COMPACTION_SESSION
         self.opencode_database = DATABASE_SHARED
+        self.codex_enabled = False
         self.stall_minutes = DEFAULT_STALL_MINUTES
         # The setting the running OpenCode server was started with.
         self._backend_compaction_model: str | None = None
@@ -1620,6 +1654,7 @@ class OpenCodeController:
         self._usual_database = _database_file(_SHARED_DATABASE)
         self._go_quota: tuple[tuple[QuotaWindow, ...], float] | None = None
         self._go_quota_lock = asyncio.Lock()
+        self._codex = CodexBackend(codex_binary)
         self._usage = UsageLedger(self._store)
         self.model_policy = ModelPolicy(
             self._store,
@@ -2004,6 +2039,16 @@ class OpenCodeController:
                 run.result = run.result[dropped:]
                 run.output_base += dropped
             self._runs[run.run_id] = run
+            if is_codex_session(run.session_id):
+                # Nothing that was still to come has outlived the old process.
+                run.awaiting_fresh_idle = False
+                self._codex.adopt(
+                    run.session_id,
+                    directory=str(run.directory),
+                    agent=run.agent,
+                    model=run.model or "",
+                    subagents="none" if run.subagents == "none" else "inherit",
+                )
             for session_id in run.all_sessions:
                 self._session_to_run[session_id] = run.run_id
             if needs_persistence and not out_of_reach:
@@ -2116,7 +2161,10 @@ class OpenCodeController:
         deleted = 0
         async with self._prune_lock:
             # Runs in another database stay, so they must not fill the batches.
-            in_reach = (self._database_in_use, self._usual_database)
+            reachable = {self._database_in_use}
+            if self.codex_enabled:
+                reachable.add(_CODEX_DATABASE)
+            in_reach = (self._usual_database, reachable)
             candidates = await asyncio.to_thread(
                 store.expired_run_ids,
                 cutoff,
@@ -2243,7 +2291,7 @@ class OpenCodeController:
     async def _prune_opencode_run(self, run: RunState) -> bool:
         """Delete only a verified idle MCP-owned OpenCode session tree."""
         try:
-            async with asyncio.timeout(_PRUNE_OPENCODE_TIMEOUT_S):
+            async with asyncio.timeout(_prune_limit_s(run)):
                 return await self._prune_opencode_verified(run)
         except TimeoutError:
             logging.getLogger(__name__).warning(
@@ -2254,7 +2302,8 @@ class OpenCodeController:
 
     async def _prune_opencode_verified(self, run: RunState) -> bool:
         """Fail closed on active work, ambiguous ownership or incomplete APIs."""
-        await self._ensure_server()
+        if not is_codex_session(run.session_id):
+            await self._ensure_server()
         session_ids = await self._prune_owned_tree(run)
         if session_ids is None:
             return False
@@ -2267,7 +2316,7 @@ class OpenCodeController:
             return False
 
         async def active_sessions() -> set[str] | None:
-            response = await self._request("GET", "/api/session/active")
+            response = await self._read_active(run.session_id)
             active_data = _as_dict(response.json()).get("data")
             if not isinstance(active_data, dict):
                 return None
@@ -2858,6 +2907,12 @@ class OpenCodeController:
         params: dict[str, str] | None = None,
         timeout: float | None = 10.0,
     ) -> httpx.Response:
+        if handles(path, body, params or {}):
+            if self._closing:
+                raise RuntimeError("controller is closed")
+            if not self.codex_enabled:
+                raise httpx.ConnectError("Codex is off")
+            return await self._codex.request(method, path, body=body, params=params)
         await self._ensure_server()
         assert self._client is not None
         response = await self._client.request(
@@ -2870,10 +2925,23 @@ class OpenCodeController:
         response.raise_for_status()
         return response
 
+    async def _read_active(
+        self, session_id: str, timeout: float | None = 10.0
+    ) -> httpx.Response:
+        """Ask the backend that ``session_id`` is in for its active sessions."""
+        if is_codex_session(session_id):
+            return httpx.Response(200, json={"data": self._codex.active()})
+        return await self._request("GET", "/api/session/active", timeout=timeout)
+
     async def _background_jobs(
         self, session_ids: set[str] | None, *, root: str | None = None
     ) -> tuple[_BackgroundJob, ...] | None:
         """Read the job outbox, including settled jobs whose notices are pending."""
+        if is_codex_session(root) or (
+            session_ids and all(map(is_codex_session, session_ids))
+        ):
+            # Codex has no such jobs: a command it starts belongs to its turn.
+            return ()
         # For a quiescence check, filter by known owners locally so a deleted
         # intermediate session cannot hide jobs from its known descendants.
         # For a stop, require native confirmation of the current root lineage.
@@ -2925,10 +2993,10 @@ class OpenCodeController:
         """Fence a new terminal phase against work in known descendant sessions."""
         return await self._background_jobs(run.all_sessions)
 
-    async def _active_sessions(self) -> set[str] | None:
+    async def _active_sessions(self, run: RunState) -> set[str] | None:
         try:
-            reply = await self._request(
-                "GET", "/api/session/active", timeout=_BACKGROUND_JOB_IO_TIMEOUT_S
+            reply = await self._read_active(
+                run.session_id, _BACKGROUND_JOB_IO_TIMEOUT_S
             )
             data = _as_dict(reply.json()).get("data")
         except (httpx.HTTPError, ValueError):
@@ -2957,6 +3025,7 @@ class OpenCodeController:
             self.compaction_model = compaction
         if saved.get("opencode_database") in _DATABASES:
             self.opencode_database = saved["opencode_database"]
+        self.codex_enabled = saved.get("codex") is True
 
     def _usable_compaction_model(self, value: str) -> bool:
         if value in {COMPACTION_SESSION, COMPACTION_OPENCODE}:
@@ -3022,6 +3091,7 @@ class OpenCodeController:
             "opencode_database": self.opencode_database,
             "opencode_database_file": self._database_in_use,
             "stall_minutes": self.stall_minutes,
+            "codex": self.codex_enabled,
         }
         chosen = _opencode_database(self.opencode_database)
         if chosen != self._database_in_use:
@@ -3131,6 +3201,46 @@ class OpenCodeController:
             )
         return result
 
+    async def set_codex(self, value: object) -> dict[str, Any]:
+        """Turn runs in Codex on or off."""
+        if not isinstance(value, bool):
+            return {"ok": False, "error": "codex must be true or false"}
+        if value:
+            if not is_installed(self._codex.client.binary):
+                return {
+                    "ok": False,
+                    "error": f"the Codex CLI ({self._codex.client.binary}) was not "
+                    "found; set OPENCODE_SUBAGENTS_CODEX_BIN",
+                }
+            try:
+                await self._codex.rate_limits()
+            except (httpx.HTTPError, CodexError) as exc:
+                return {
+                    "ok": False,
+                    "error": f"Codex is not ready ({exc}); sign in with: codex login",
+                }
+        elif any(
+            is_codex_session(run.session_id) and run.phase in _OCCUPYING_PHASES
+            for run in self._runs.values()
+        ):
+            return {"ok": False, "error": "runs in Codex are still active"}
+        previous = self.codex_enabled
+        if not value:
+            # From here on Codex takes no request, so none can slip in between
+            # the look at the runs and the end of the process.
+            self.codex_enabled = False
+        try:
+            await self._save_service_settings(codex=value)
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            self.codex_enabled = previous
+            return {"ok": False, "error": f"could not save the setting: {exc}"}
+        self.codex_enabled = value
+        if not value:
+            await self._codex.client.rest()
+        # The model list changes with it.
+        self._catalogue = None
+        return {"ok": True, "changed": value != previous, **self.service_settings()}
+
     async def set_stall_minutes(self, value: object) -> dict[str, Any]:
         """Set how long a busy run may stay silent before it is resumed (0: never)."""
         if type(value) is not int or not 0 <= value <= MAX_STALL_MINUTES:
@@ -3229,10 +3339,17 @@ class OpenCodeController:
         effective_model = await self.select_model(model)
         if fallback_models is not None:
             fallback_models = await self.check_fallback_models(fallback_models)
+        in_codex = is_codex_model(effective_model)
+        if in_codex:
+            self._check_codex_run(agent, subagents)
+        if any(is_codex_model(item) != in_codex for item in fallback_models or ()):
+            message = "a run cannot fall back from OpenCode to Codex or the reverse"
+            raise ValueError(message)
         started_at = asyncio.get_running_loop().time()
         await self._reserve_capacity()
         try:
-            await self._ensure_server()
+            if not in_codex:
+                await self._ensure_server()
             # Another orchestrator may have changed the allowlist while
             # backend startup was in progress. Recheck before session creation.
             await self.select_model(effective_model)
@@ -3247,7 +3364,9 @@ class OpenCodeController:
                 "agent": agent,
                 "model": self._model_body(effective_model),
             }
-            if rules := subagent_rules(subagents):
+            if in_codex:
+                body["subagents"] = subagents
+            elif rules := subagent_rules(subagents):
                 body["permissions"] = rules
             try:
                 response = await self._request("POST", "/api/session", body=body)
@@ -3284,7 +3403,7 @@ class OpenCodeController:
                 managed_profile=profile_use is not None,
                 subagents=subagents,
                 fallback_models=fallback_models,
-                database=self._database_in_use,
+                database=_CODEX_DATABASE if in_codex else self._database_in_use,
             )
             self._runs[run_id] = run
             self._session_to_run[session_id] = run_id
@@ -3359,6 +3478,21 @@ class OpenCodeController:
                     "Could not persist status warning for run %s", run.run_id
                 )
             return self._snapshot(run, 0)
+
+    def _check_codex_run(self, agent: str, subagents: SubagentSetting) -> None:
+        """Refuse what a run in Codex cannot be given."""
+        if not self.codex_enabled:
+            message = "Codex is off; turn it on with configure_service(codex=true)"
+            raise ValueError(message)
+        if agent not in CODEX_AGENTS:
+            message = (
+                f"a Codex model runs only as {' or '.join(CODEX_AGENTS)}, not as the "
+                f"OpenCode profile {agent!r}"
+            )
+            raise ValueError(message)
+        if subagents not in CODEX_SUBAGENT_SETTINGS:
+            message = "with a Codex model, subagents must be inherit, all or none"
+            raise ValueError(message)
 
     async def _post_prompt(
         self, session_id: str, text: str, delivery: PromptDelivery
@@ -3442,6 +3576,9 @@ class OpenCodeController:
                 return children, False
             items = [_as_dict(item) for item in _as_list(raw)]
             children.extend(items)
+            if is_codex_session(parent_id):
+                # Codex's come all at once.
+                return children, True
             next_cursor = _as_dict(data.get("cursor")).get("next")
             if not next_cursor:
                 # If cursor.next is absent, only a shorter-than-requested page
@@ -3589,7 +3726,7 @@ class OpenCodeController:
             inbox_resp,
             session_resp,
         ) = await asyncio.gather(
-            self._request("GET", "/api/session/active"),
+            self._read_active(run.session_id),
             self._request("GET", f"/api/session/{run.session_id}/permission"),
             self._request("GET", f"/api/session/{run.session_id}/form"),
             self._request("GET", f"/api/session/{run.session_id}/inbox"),
@@ -3895,7 +4032,7 @@ class OpenCodeController:
                     # A job can be consumed while admitting a synthetic turn.
                     # Recheck foreground and let the next sweep read fresh
                     # messages if a previously visible job has just cleared.
-                    active_after_jobs = await self._active_sessions()
+                    active_after_jobs = await self._active_sessions(run)
                     if active_after_jobs is None:
                         warnings.append(
                             "active status after background jobs unavailable"
@@ -3977,6 +4114,16 @@ class OpenCodeController:
 
             fresh_idle_for_dispatch = False
             post_user_seen = run.fresh_post_user_seen
+            newest_assistant = max(
+                (
+                    str(message.get("id"))
+                    for message in messages
+                    if message.get("type") == "assistant"
+                ),
+                default="",
+            )
+            growing_since = run.newest_assistant or newest_assistant
+            run.newest_assistant = newest_assistant
             for message in messages:
                 message_id = message.get("id")
                 if not isinstance(message_id, str):
@@ -4056,7 +4203,12 @@ class OpenCodeController:
                 if message_type == "assistant":
                     if is_new:
                         run.assistant_steps += 1
-                    for tool_event in _tool_events_from_message(message):
+                    tool_events = _tool_events_from_message(message)
+                    if in_codex := is_codex_session(run.session_id):
+                        # A turn is one growing message there, with any number
+                        # of calls: stay well within the states that are kept.
+                        tool_events = tool_events[-_MAX_TOOL_STATES // 2 :]
+                    for tool_event in tool_events:
                         call_id = tool_event.get("call_id")
                         if not isinstance(call_id, str):
                             if is_new:
@@ -4066,7 +4218,14 @@ class OpenCodeController:
                         tool_key = f"{message_id}:{call_id}"
                         tool_status = str(tool_event.get("status"))
                         old_status = run.tool_states.get(tool_key)
-                        if is_new or (
+                        if in_codex and old_status is None and not is_new:
+                            if message_id < growing_since:
+                                # Reported long ago, and its state since dropped.
+                                continue
+                            # It came with the growth of this turn.
+                            self._record(run, "tool", tool_event)
+                            changed = True
+                        elif is_new or (
                             old_status is not None and old_status != tool_status
                         ):
                             self._record(run, "tool", tool_event)
@@ -4086,7 +4245,11 @@ class OpenCodeController:
                         # Older saved runs did not record partial message content.
                         # Establish a baseline instead of duplicating their output.
                         run.assistant_texts[message_id] = chunk
-                    elif chunk != previous:
+                    elif previous is not None and previous.startswith(chunk):
+                        # Nothing new, or less than before: text that was still
+                        # streaming when the backend stopped is not saved.
+                        pass
+                    else:
                         if previous is not None and chunk.startswith(previous):
                             suffix = chunk[len(previous) :]
                             continued = run.last_output_message_id == message_id
@@ -4493,6 +4656,8 @@ class OpenCodeController:
             recent = run.compaction_steps[-_COMPACTION_LOOP_COUNT:]
             if (
                 not run.compaction_loop
+                # A whole turn is one step there, however much happens in it.
+                and not is_codex_session(run.session_id)
                 and len(recent) == _COMPACTION_LOOP_COUNT
                 and recent[-1] - recent[0] <= _COMPACTION_LOOP_STEPS
             ):
@@ -4662,11 +4827,14 @@ class OpenCodeController:
         return tuple(checked)
 
     def _fallback_chain(self, run: RunState) -> tuple[str, ...]:
-        return (
+        """The run's fallback models, as far as its session can use them."""
+        chain = (
             run.fallback_models
             if run.fallback_models is not None
             else self.model_policy.fallbacks
         )
+        in_codex = is_codex_session(run.session_id)
+        return tuple(item for item in chain if is_codex_model(item) == in_codex)
 
     def _fallback_candidates(self, run: RunState, failure: _TurnError) -> list[str]:
         """Models this run may still switch to after ``failure``, in order.
@@ -5411,14 +5579,20 @@ class OpenCodeController:
                     run.completion_admission_confirmed = True
                 self._record(run, f"message.{delivery}", {"text": text[:500]})
                 self._notify(run)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
-            # No native HTTP request was dispatched: restore the prior turn's
-            # completion fence and allow a previously completed profile to
-            # release when the dispatch ticket drains.
+        except Exception as exc:
             async with run.control_lock:
-                if dispatch_generation == run.completion_dispatch_generation:
+                if dispatch_generation != run.completion_dispatch_generation:
+                    raise
+                if _prompt_never_admitted(exc):
+                    # Not sent, or refused: restore the prior turn's completion
+                    # fence and allow a previously completed profile to release
+                    # when the dispatch ticket drains. A cancellation may have
+                    # moved on meanwhile; its phase stays.
+                    prior_phase = prior_completion[0]
+                    if run.phase == "running" and not run.cancel_requested:
+                        run.phase = prior_phase
                     (
-                        run.phase,
+                        _,
                         run.awaiting_fresh_idle,
                         run.fresh_post_user_seen,
                         run.fresh_idle_seen,
@@ -5427,21 +5601,14 @@ class OpenCodeController:
                         run.admitted_user_message_id,
                         run.admitted_user_message_time,
                     ) = prior_completion
-                    run.warning = f"prompt was not dispatched: {type(exc).__name__}"
-                    self._record(
-                        run,
-                        "prompt.not_dispatched",
-                        {"error_type": type(exc).__name__, "delivery": delivery},
-                    )
-                    self._notify(run)
-            raise
-        except Exception as exc:
-            # HTTP 5xx / timeout after connection can be ambiguous: OpenCode
-            # may have accepted the prompt before its response was lost.
-            # Keep the lease, but permit new user+idle events *after* this
-            # attempt to establish eventual native completion.
-            async with run.control_lock:
-                if dispatch_generation == run.completion_dispatch_generation:
+                    run.warning = f"prompt was not dispatched: {_describe_error(exc)}"
+                    event = "prompt.not_dispatched"
+                else:
+                    # HTTP 5xx / timeout after connection can be ambiguous: the
+                    # backend may have accepted the prompt before its response
+                    # was lost. Keep the lease, but permit new user+idle events
+                    # *after* this attempt to establish eventual native
+                    # completion.
                     run.completion_admission_confirmed = True
                     run.latest_admission_time = max(
                         run.latest_admission_time or 0.0, attempt_boundary
@@ -5450,12 +5617,13 @@ class OpenCodeController:
                         f"prompt submission uncertain: {type(exc).__name__}; "
                         "verify native session before clearing its profile"
                     )
-                    self._record(
-                        run,
-                        "prompt.submission_uncertain",
-                        {"error_type": type(exc).__name__, "delivery": delivery},
-                    )
-                    self._notify(run)
+                    event = "prompt.submission_uncertain"
+                self._record(
+                    run,
+                    event,
+                    {"error_type": type(exc).__name__, "delivery": delivery},
+                )
+                self._notify(run)
             raise
         finally:
             # The ticket fences backend dispatch only. An informational poll
@@ -6064,6 +6232,9 @@ class OpenCodeController:
                 await self._stop_owned_background_jobs(run)
 
             for session_id in [*sorted(run.child_sessions), run.session_id]:
+                if is_codex_session(session_id):
+                    # A waiting prompt would begin as the turn before it ends.
+                    self._codex.hold(session_id)
                 if session_id not in interrupted:
                     try:
                         confirmed_interrupt = await self._interrupt_session(session_id)
@@ -6141,7 +6312,7 @@ class OpenCodeController:
                     f"{len(jobs)} OpenCode background job(s) or notices pending"
                 )
             try:
-                response = await self._request("GET", "/api/session/active")
+                response = await self._read_active(run.session_id)
                 data = _as_dict(response.json()).get("data")
                 if not isinstance(data, dict):
                     message = "malformed active-session response"
@@ -6286,12 +6457,11 @@ class OpenCodeController:
         while True:
             records, catalogue = await self._read_model_records()
             loaded = {model.partition("/")[0] for model in catalogue}
-            missing = tuple(
-                sorted(
-                    {model.partition("/")[0] for model in self.model_policy.allowed}
-                    - loaded
-                )
-            )
+            # Waiting for OpenCode does not bring Codex's.
+            expected = {
+                model.partition("/")[0] for model in self.model_policy.allowed
+            } - {CODEX_PROVIDER}
+            missing = tuple(sorted(expected - loaded))
             if not missing or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
@@ -6303,7 +6473,9 @@ class OpenCodeController:
             if model.partition("/")[0] not in loaded
         }
         self._catalogue_expires_at = time.monotonic() + (
-            _CATALOGUE_INCOMPLETE_TTL_S if missing else self.catalogue_ttl_s
+            _CATALOGUE_INCOMPLETE_TTL_S
+            if missing or (self.codex_enabled and CODEX_PROVIDER not in loaded)
+            else self.catalogue_ttl_s
         )
         self.catalogue_missing_providers = missing
         return records
@@ -6313,9 +6485,17 @@ class OpenCodeController:
     ) -> tuple[list[dict[str, Any]], dict[str, frozenset[str]]]:
         """Read /api/model once into records and an enabled-model catalogue."""
         response = await self._request("GET", "/api/model")
+        listed = _as_list(_as_dict(response.json()).get("data"))
+        if self.codex_enabled:
+            try:
+                listed = [*listed, *await self._codex.models()]
+            except (httpx.HTTPError, CodexError) as exc:
+                logging.getLogger(__name__).warning(
+                    "Codex's models are unavailable: %s", exc
+                )
         records: list[dict[str, Any]] = []
         catalogue: dict[str, frozenset[str]] = {}
-        for item in _as_list(_as_dict(response.json()).get("data")):
+        for item in listed:
             info = _as_dict(item)
             provider = info.get("providerID")
             identifier = info.get("id")
@@ -6347,6 +6527,17 @@ class OpenCodeController:
         """Models known to cost nothing; none when prices cannot be read."""
         await self.model_catalogue()
         return self._free_models
+
+    async def codex_quota(self) -> tuple[QuotaWindow, ...]:
+        """What is left of the Codex allowance; raises like ``go_quota``."""
+        if not self.codex_enabled:
+            message = "Codex is off"
+            raise QuotaUnavailableError(message)
+        try:
+            return read_codex_quota(await self._codex.rate_limits())
+        except (httpx.HTTPError, CodexError) as exc:
+            message = f"Codex could not be asked: {exc}"
+            raise QuotaUnavailableError(message) from exc
 
     async def go_quota(self) -> tuple[QuotaWindow, ...]:
         """What is left of the OpenCode Go quota, cached briefly.
@@ -6454,6 +6645,12 @@ class OpenCodeController:
         """Set the model for future turns; do not restart running inference."""
         selected = await self.select_model(model)
         run = self._require_session(run_id)
+        if is_codex_model(selected) != is_codex_session(run.session_id):
+            message = (
+                "a run cannot move between OpenCode and Codex; start a new one with "
+                "that model"
+            )
+            raise ValueError(message)
         async with run.control_lock:
             # Re-check a concurrent policy change without network I/O under
             # the lock, using the cached catalogue (at most TTL-old, or older
@@ -6524,6 +6721,12 @@ class OpenCodeController:
         children already working carry on.
         """
         run = self._require_session(run_id)
+        if is_codex_session(run.session_id):
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "error": "for a run in Codex, subagents can only be set at its start",
+            }
         try:
             setting = normalise_subagents(value)
         except ValueError as exc:
@@ -6665,7 +6868,7 @@ class OpenCodeController:
         sessions = run.all_sessions
         try:
             try:
-                async with asyncio.timeout(_PRUNE_OPENCODE_TIMEOUT_S):
+                async with asyncio.timeout(_prune_limit_s(run)):
                     deleted = await self._prune_opencode_verified(run)
             except TimeoutError:
                 return {
@@ -6673,7 +6876,7 @@ class OpenCodeController:
                     "run_id": run_id,
                     "status": run.phase,
                     "error": (
-                        f"OpenCode did not finish within {_PRUNE_OPENCODE_TIMEOUT_S:.0f}"
+                        f"the deletion did not finish within {_prune_limit_s(run):.0f}"
                         " s; some sessions may already be gone. The run record is "
                         "kept: repeat the deletion"
                     ),
@@ -6684,7 +6887,7 @@ class OpenCodeController:
                     "run_id": run_id,
                     "status": run.phase,
                     "error": (
-                        f"OpenCode deletion failed: {_describe_error(exc)}; the run "
+                        f"deleting its sessions failed: {_describe_error(exc)}; the run "
                         "record is kept so the deletion can be repeated"
                     ),
                 }
@@ -6754,6 +6957,13 @@ class OpenCodeController:
 
     def _elsewhere(self, run: RunState) -> str | None:
         """Why this run's session cannot be reached, if its database is not open."""
+        if is_codex_session(run.session_id):
+            return (
+                None
+                if self.codex_enabled
+                else "this run's session is in Codex, which is off: its saved output "
+                "can be read; configure_service(codex=true) brings the rest back"
+            )
         database = self._database_of(run)
         if database == self._database_in_use:
             return None
@@ -6935,6 +7145,7 @@ class OpenCodeController:
                 task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            await self._codex.close()
             await self._stop_server()
         # Poll/control cancellations can enqueue a late release after our
         # first drain. Collect those tasks before the event loop exits.
