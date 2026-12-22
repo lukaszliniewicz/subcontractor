@@ -298,7 +298,32 @@ class Session:
         }
 
 
-def _attach(controller: OpenCodeController, sessions: dict[str, Session]) -> None:
+def _model_list(prices: dict[str, float] | None) -> Reply:
+    """The model list OpenCode would report; without prices it cannot be read."""
+    if prices is None:
+        message = "model list unavailable"
+        raise httpx.ConnectError(message)
+    return Reply(
+        {
+            "data": [
+                {
+                    "providerID": model.partition("/")[0],
+                    "id": model.partition("/")[2],
+                    "enabled": True,
+                    "variants": [{"id": "max"}],
+                    "cost": [{"input": price, "output": price}],
+                }
+                for model, price in prices.items()
+            ]
+        }
+    )
+
+
+def _attach(
+    controller: OpenCodeController,
+    sessions: dict[str, Session],
+    prices: dict[str, float] | None = None,
+) -> None:
     controller._refresh_children = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
     async def request(  # noqa: PLR0911
@@ -312,6 +337,8 @@ def _attach(controller: OpenCodeController, sessions: dict[str, Session]) -> Non
             return Reply({"data": {}})
         if url == "/api/experimental/job":
             return Reply({"data": []})
+        if url == "/api/model":
+            return _model_list(prices)
         found = re.fullmatch(r"/api/session/([^/]+)(?:/(\w+))?", url)
         assert found is not None, url
         session = sessions[found.group(1)]
@@ -352,17 +379,19 @@ def _recovering(
     *,
     fallbacks: tuple[str, ...] = (),
     name: str = "run_retry",
+    prices: dict[str, float] | None = None,
 ) -> tuple[OpenCodeController, RunState]:
     controller = OpenCodeController(
         "opencode",
         MODEL,
         state_path=tmp_path / "state.sqlite3",
         allowed_models=[MODEL, *fallbacks],
+        catalogue_settle_s=0,
     )
     controller.model_policy.fallbacks = fallbacks
     run = RunState(name, f"ses_{name}", Path(), "build", model=MODEL)
     controller._runs[run.run_id] = run
-    _attach(controller, {run.session_id: session})
+    _attach(controller, {run.session_id: session}, prices)
     return controller, run
 
 
@@ -476,11 +505,72 @@ async def test_quota_error_switches_to_another_provider_at_once(
     assert len(session.prompts) == 1
 
 
+NO_ROUTE = {"type": "provider.no-route", "status": 503, "message": "no route"}
+FREE = "opencode-go/savant-free#max"
+PAID = "opencode-go/other-paid"
+GO_PRICES = {FALLBACK: 0.15, PAID: 0.07, FREE.partition("#")[0]: 0.0}
+
+
+@pytest.mark.parametrize(
+    ("error", "prices", "expected"),
+    [
+        # The quota covers the provider's paid models only.
+        (QUOTA_ERROR, GO_PRICES, FREE),
+        # All zero: this provider reports no prices, so zero does not mean free.
+        (QUOTA_ERROR, dict.fromkeys(GO_PRICES, 0.0), MODEL),
+        # Prices unknown: all of the provider's models count as paid.
+        (QUOTA_ERROR, None, MODEL),
+        # A route is shared by free models too.
+        (NO_ROUTE, GO_PRICES, MODEL),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_used_up_quota_leaves_the_providers_free_models(
+    tmp_path: Path,
+    error: dict[str, Any],
+    prices: dict[str, float] | None,
+    expected: str,
+) -> None:
+    session = Session(error, [None])
+    controller, run = _recovering(
+        tmp_path, session, fallbacks=(PAID, FREE, MODEL, FALLBACK), prices=prices
+    )
+    run.model = FALLBACK
+    await _drive(controller, run, lambda: run.phase == "completed")
+    assert run.model == expected
+    assert run.fallbacks_used == 1
+
+
+@pytest.mark.asyncio
+async def test_a_free_models_own_limit_leaves_the_paid_ones(tmp_path: Path) -> None:
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(
+        tmp_path, session, fallbacks=(FREE, PAID, MODEL), prices=GO_PRICES
+    )
+    run.model = FREE
+    await _drive(controller, run, lambda: run.phase == "completed")
+    assert run.model == PAID
+
+
+@pytest.mark.asyncio
+async def test_a_switch_after_a_restart_still_knows_the_free_models(
+    tmp_path: Path,
+) -> None:
+    """Prices are not saved: the switch reads them again before choosing."""
+    session = Session(QUOTA_ERROR, [None])
+    controller, run = _recovering(
+        tmp_path, session, fallbacks=(FREE, MODEL), prices=GO_PRICES
+    )
+    run.model = FALLBACK
+    failure = controller_module._TurnError(QUOTA_ERROR, "msg_1", None)
+    assert controller._catalogue is None
+    assert await controller._switch_to_fallback(run, failure) == FREE
+
+
 @pytest.mark.asyncio
 async def test_a_routing_error_switches_before_retrying(tmp_path: Path) -> None:
     """A 503 no-route is a routing failure first, a passing error second."""
-    no_route = {"type": "provider.no-route", "status": 503, "message": "no route"}
-    session = Session(no_route, [None])
+    session = Session(NO_ROUTE, [None])
     controller, run = _recovering(tmp_path, session, fallbacks=(FALLBACK,))
     await _drive(controller, run, lambda: run.phase == "completed")
     assert not _events(run, "turn.retry")
