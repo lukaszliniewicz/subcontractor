@@ -957,12 +957,12 @@ async def check_quota(model: str = "") -> str:
     runs share it, so look before starting a batch or a long run. The figures
     can be up to 30 seconds old.
     """
-    wanted = model.strip() or controller.model_policy.default
     try:
-        validate_model(wanted)
+        # As at a launch, so that this never clears what a launch refuses.
+        wanted = await controller.select_model(model.strip() or None)
     except ValueError as exc:
         return json.dumps({"ok": False, "error": str(exc)})
-    free: frozenset[str] = frozenset()
+    free: frozenset[str] | None = None
     try:
         catalogue = await controller.model_catalogue()
         free = await controller.free_models()
@@ -971,15 +971,11 @@ async def check_quota(model: str = "") -> str:
             "model prices unavailable: %s", type(exc).__name__
         )
     else:
-        name = wanted.partition("#")[0]
-        provider = name.partition("/")[0]
-        if name not in catalogue and any(
-            item.partition("/")[0] == provider for item in catalogue
-        ):
+        if (name := wanted.partition("#")[0]) not in catalogue:
             return json.dumps(
                 {
                     "ok": False,
-                    "error": f"{provider} has no enabled model {name}; "
+                    "error": f"OpenCode has no enabled model {name}; "
                     "look it up with find_models",
                 }
             )

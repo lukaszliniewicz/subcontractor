@@ -290,16 +290,19 @@ such turns itself instead of ending the run.
 
 ### Checking the quota first
 
-`check_quota` answers before a run is started. For the default model, or the
-one passed as `model`, `status` is:
+`check_quota` answers before a run is started. It refuses a model that a run
+could not use. For the default model, or the one passed as `model`, `status`
+is:
 
 - `available`: the model draws on the OpenCode Go quota, and there is some left.
 - `used_up`: it does, and there is none until `available_at`. `alternatives`
-  lists the fallback models that still work; a run started anyway switches to
-  the first of them by itself.
+  lists the configured fallback models that still work; a run started anyway
+  switches to the first of them by itself, unless it was given
+  `fallback_models` of its own.
 - `not_reported`: a free model, or another provider. OpenCode has no figures
   for these.
-- `unknown`: the figures could not be read; `go_quota_unavailable` says why.
+- `unknown`: the figures could not be read (`go_quota_unavailable` says why), or
+  the model list could not, so that the model may be a free one.
 
 `go_quota` shows the rolling, weekly and monthly allowance, with the share used
 and the time of the next reset. Go by `limited` rather than by the percentage:
