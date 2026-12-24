@@ -2197,7 +2197,7 @@ function isInflight(key) {
 
 class ControlError extends Error {}
 
-// Problems a finished run's status does not show; see the README.
+// Problems a finished run's status does not show; see docs/runs.md.
 const FLAG_LABELS = {
   empty_reply: {
     label: "empty reply",
