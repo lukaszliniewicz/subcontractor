@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController, RunState
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.state_store import RunStore
 
 if TYPE_CHECKING:
     from pathlib import Path

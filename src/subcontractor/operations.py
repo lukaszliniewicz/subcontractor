@@ -11,14 +11,14 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
-from child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
+from subcontractor.child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
 
 if TYPE_CHECKING:
     from typing import Any
 
-    from controller import Delivery, OpenCodeController
-    from profile_store import ProfileStore
-    from profile_uses import ProfileUse
+    from subcontractor.controller import Delivery, OpenCodeController
+    from subcontractor.profile_store import ProfileStore
+    from subcontractor.profile_uses import ProfileUse
 
 DELIVERIES = frozenset({"steer", "queue", "interrupt"})
 PERMISSION_RESPONSES = frozenset({"once", "always", "reject"})

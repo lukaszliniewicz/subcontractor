@@ -16,9 +16,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController
-from profile_rules import normalise_mcp, permission_rules
-from profile_store import ProfileStore
+from subcontractor.controller import OpenCodeController
+from subcontractor.profile_rules import normalise_mcp, permission_rules
+from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -42,7 +42,7 @@ _OLD_RULES = """permissions:
 @pytest.fixture
 def server() -> ModuleType:
     """The server module, imported once the test's environment is in place."""
-    return importlib.import_module("server")
+    return importlib.import_module("subcontractor.server")
 
 
 def _effect(document: str, action: str, resource: str = "*") -> str:
@@ -333,9 +333,9 @@ def test_service_start_refreshes_unless_mutations_are_off(
     monkeypatch.setattr(server, "PROFILE_STORE", store)
     monkeypatch.setattr(server.mcp, "run", run)
     monkeypatch.setattr(server, "PROFILE_MUTATIONS_ENABLED", False)
-    server.main(["--transport", "stdio"])
+    server.serve("stdio")
     monkeypatch.setattr(server, "PROFILE_MUTATIONS_ENABLED", True)
-    server.main(["--transport", "stdio"])
+    server.serve("stdio")
     assert started == [1, 2]
 
 
@@ -353,7 +353,7 @@ def test_service_starts_although_profiles_cannot_be_read(
 
     monkeypatch.setattr(server, "PROFILE_STORE", store)
     monkeypatch.setattr(server.mcp, "run", run)
-    server.main(["--transport", "stdio"])
+    server.serve("stdio")
     assert started == [True]
 
 

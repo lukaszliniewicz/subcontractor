@@ -1250,8 +1250,7 @@ wheels = [
 
 [[package]]
 name = "subcontractor"
-version = "0.12.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "httpx" },
     { name = "mcp" },

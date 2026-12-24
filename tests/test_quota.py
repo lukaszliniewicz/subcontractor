@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController
+from subcontractor.controller import OpenCodeController
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -82,7 +82,7 @@ class OpenCode:
 @pytest.fixture
 def check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:  # noqa: ANN401
     """Run the tool against a stand-in for OpenCode."""
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     async def run(
         opencode: OpenCode,

@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from controller import OpenCodeController, RunState
-from model_policy import model_body
-from profile_store import ProfileStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.model_policy import model_body
+from subcontractor.profile_store import ProfileStore
 from tests.opencode_binary import opencode_binary
 
 if TYPE_CHECKING:

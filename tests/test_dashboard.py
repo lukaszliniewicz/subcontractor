@@ -17,9 +17,9 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 import pytest
 
-import dashboard
-from controller import OpenCodeController, RunState
-from dashboard import (
+from subcontractor import dashboard
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.dashboard import (
     MAX_CONTROL_BODY_BYTES,
     MAX_IDENTIFIER_CHARS,
     MAX_MESSAGE_CHARS,
@@ -30,8 +30,8 @@ from dashboard import (
     session_cookie_name,
     start_dashboard,
 )
-from operations import DEFAULT_DISMISS_MESSAGE, RunOperations
-from profile_store import ProfileStore
+from subcontractor.operations import DEFAULT_DISMISS_MESSAGE, RunOperations
+from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -1223,7 +1223,7 @@ async def test_applied_and_refused_controls_are_logged(
     fake, operations = _fake_operations()
     keeper = _keeper(tmp_path)
     app = _app(operations, keeper=keeper)
-    caplog.set_level(logging.INFO, logger="dashboard")
+    caplog.set_level(logging.INFO, logger="subcontractor.dashboard")
     async with _client(app) as client:
         await _login(client, keeper)
         applied = await client.post(
@@ -1238,7 +1238,9 @@ async def test_applied_and_refused_controls_are_logged(
             headers=_control_headers(),
         )
     assert (applied.status_code, refused.status_code) == (200, 409)
-    records = [record for record in caplog.records if record.name == "dashboard"]
+    records = [
+        record for record in caplog.records if record.name == "subcontractor.dashboard"
+    ]
     assert len(records) == 2
     applied_text, refused_text = (record.getMessage() for record in records)
     assert "message" in applied_text
@@ -1260,7 +1262,7 @@ async def test_a_refusal_without_an_error_logs_the_status(
     _fake, operations = _fake_operations(result=refused)
     keeper = _keeper(tmp_path)
     app = _app(operations, keeper=keeper)
-    caplog.set_level(logging.INFO, logger="dashboard")
+    caplog.set_level(logging.INFO, logger="subcontractor.dashboard")
     async with _client(app) as client:
         await _login(client, keeper)
         response = await client.post(
@@ -1268,7 +1270,9 @@ async def test_a_refusal_without_an_error_logs_the_status(
         )
     assert response.status_code == 409
     assert _json(response) == refused
-    records = [record for record in caplog.records if record.name == "dashboard"]
+    records = [
+        record for record in caplog.records if record.name == "subcontractor.dashboard"
+    ]
     assert len(records) == 1
     assert "'cancel_unconfirmed'" in records[0].getMessage()
     assert _CONTROL_RUN in records[0].getMessage()
@@ -1737,11 +1741,11 @@ def test_dashboard_port_reads_the_environment(
     raw: str | None,
     expected: int | None,
 ) -> None:
-    """Only a real TCP port enables the dashboard; the rest logs and stays off."""
+    """A TCP port enables the dashboard, 0 turns it off, and nonsense is logged."""
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     if raw is None:
         monkeypatch.delenv("OPENCODE_SUBAGENTS_DASHBOARD_PORT", raising=False)
@@ -1751,7 +1755,7 @@ def test_dashboard_port_reads_the_environment(
     with caplog.at_level(logging.ERROR):
         assert server._dashboard_port() == expected
     errors = [record for record in caplog.records if record.levelno == logging.ERROR]
-    invalid = expected is None and raw is not None and bool(raw.strip())
+    invalid = raw in {"70000", "abc"}
     if invalid:
         assert errors
         assert "OPENCODE_SUBAGENTS_DASHBOARD_PORT" in errors[0].getMessage()
@@ -1767,7 +1771,7 @@ async def test_starting_the_dashboard_is_optional_and_survives_failure(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     monkeypatch.setattr(server, "DASHBOARD_PORT", None)
     assert await server._start_dashboard() is None

@@ -9,7 +9,6 @@ Python SDK v2 API (``mcp.server.mcpserver.MCPServer``).
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import logging
@@ -27,15 +26,17 @@ import httpx
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 
-from child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
-from codex_backend import is_codex_model
-from controller import OpenCodeController, RunPhase, WaitUntil
-from dashboard import RunningDashboard, start_dashboard
-from model_policy import validate_model
-from operations import RunOperations
-from profile_rules import mcp_servers, shares_prefix
-from profile_store import ProfileStore
-from quota import QuotaUnavailableError, QuotaWindow, quota_report
+from subcontractor import __version__
+from subcontractor.child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
+from subcontractor.codex_backend import is_codex_model
+from subcontractor.controller import OpenCodeController, RunPhase, WaitUntil
+from subcontractor.dashboard import RunningDashboard, start_dashboard
+from subcontractor.model_policy import validate_model
+from subcontractor.opencode_binary import INSTALL_HINT, resolve_opencode_binary
+from subcontractor.operations import RunOperations
+from subcontractor.profile_rules import mcp_servers, shares_prefix
+from subcontractor.profile_store import ProfileStore
+from subcontractor.quota import QuotaUnavailableError, QuotaWindow, quota_report
 
 if TYPE_CHECKING:
     import socket
@@ -43,31 +44,12 @@ if TYPE_CHECKING:
     from typing import Any
 
 SERVER_NAME = "subcontractor"
-SERVER_VERSION = "0.12.0"
 
 # How long open connections may delay a stop.
 _DRAIN_TIMEOUT_S = 3
 
 
-def _resolve_opencode_binary() -> str:
-    """Resolve the OpenCode executable with an explicit and local-install fallback."""
-    configured = os.environ.get("OPENCODE_SUBAGENTS_BIN", "").strip()
-    if configured:
-        expanded = Path(configured).expanduser()
-        if expanded.is_absolute() or os.sep in configured:
-            return str(expanded.resolve())
-        return shutil.which(configured) or configured
-
-    found = shutil.which("opencode")
-    if found:
-        return found
-    local_install = Path.home() / ".opencode" / "bin" / "opencode"
-    if local_install.is_file():
-        return str(local_install)
-    return "opencode"
-
-
-OPENCODE_BIN = _resolve_opencode_binary()
+OPENCODE_BIN = resolve_opencode_binary()
 OPENCODE_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
 OPENCODE_CONFIG_JSONC = Path.home() / ".config" / "opencode" / "opencode.jsonc"
 OPENCODE_AGENT_DIRS = (
@@ -173,9 +155,9 @@ PROFILE_ADMIN_RELEASE_ENABLED = os.environ.get(
 
 
 def _dashboard_port() -> int | None:
-    """Read the opt-in dashboard port; unset or invalid leaves it disabled."""
+    """Read the dashboard port; unset, 0 or invalid leaves it disabled."""
     raw = os.environ.get("OPENCODE_SUBAGENTS_DASHBOARD_PORT", "").strip()
-    if not raw:
+    if raw in {"", "0"}:
         return None
     try:
         port = int(raw)
@@ -202,7 +184,7 @@ async def _start_dashboard() -> RunningDashboard | None:
             _operations(),
             port=DASHBOARD_PORT,
             state_dir=STATE_PATH.parent,
-            version=SERVER_VERSION,
+            version=__version__,
         )
     except Exception:
         logging.getLogger(__name__).exception(
@@ -240,7 +222,7 @@ async def _controller_lifespan(_server: MCPServer[None]) -> AsyncGenerator[None]
 
 mcp = MCPServer(
     SERVER_NAME,
-    version=SERVER_VERSION,
+    version=__version__,
     lifespan=_controller_lifespan,
     instructions=(
         "Controls durable agent sessions, in OpenCode and optionally Codex, for "
@@ -613,11 +595,44 @@ def _resolved_binary_path() -> str | None:
     return shutil.which(OPENCODE_BIN)
 
 
+async def _default_model_problem() -> str | None:
+    """Say so when new runs would start on a model no provider offers.
+
+    Empty when all is well, None when OpenCode's list cannot be read.
+    """
+    default = controller.model_policy.default
+    try:
+        offered = await controller.model_catalogue()
+        free = sorted(await controller.free_models())
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+        return None
+    if default.partition("#")[0] in offered:
+        return ""
+    if is_codex_model(default):
+        choose = "choose another default with configure_models(default_model=...)."
+        if not controller.codex_enabled:
+            return (
+                f"The default model, {default}, runs in Codex, which is off. Turn it "
+                f"on with configure_service(codex=true), or {choose}"
+            )
+        if not any(is_codex_model(model) for model in offered):
+            return None  # Codex's own list could not be read.
+        return f"Codex does not offer the default model, {default}; {choose}"
+    return (
+        f"No connected provider offers the default model, {default}. Sign in to its "
+        "provider with 'opencode auth login', or choose another default with "
+        "configure_models(default_model=...)"
+        + (f"; free models: {', '.join(free[:3])}" if free else "")
+        + "."
+    )
+
+
 @mcp.tool()
 async def doctor() -> str:
     """Check OpenCode startup and API access; show recent retained run failures.
 
-    This does not run inference or read the model quota (see check_quota).
+    ``problems`` says in plain words what to fix before starting runs. This
+    does not run inference or read the model quota (see check_quota).
     """
     resolved_binary = await asyncio.to_thread(_resolved_binary_path)
 
@@ -642,8 +657,8 @@ async def doctor() -> str:
             proc.kill()
             await proc.wait()
             error = "opencode --version timed out"
-    except OSError as exc:
-        error = str(exc)
+    except OSError:
+        error = f"OpenCode cannot be run ({OPENCODE_BIN}). {INSTALL_HINT}."
 
     api_ok = False
     api_info: dict[str, Any] = {}
@@ -655,6 +670,10 @@ async def doctor() -> str:
         except Exception as exc:  # noqa: BLE001 - doctor boundary reports backend errors
             api_error = f"{type(exc).__name__}: {exc}"
     background_jobs_api = api_ok and await controller.background_job_api_available()
+    problems = [reason for reason in (error, api_error) if reason]
+    model_problem = await _default_model_problem() if api_ok else None
+    if model_problem:
+        problems.append(model_problem)
 
     recent_failures = [
         {
@@ -667,12 +686,15 @@ async def doctor() -> str:
     ]
     return json.dumps(
         {
-            "ok": return_code == 0,
-            "server_version": SERVER_VERSION,
+            "ok": api_ok,
+            "problems": problems,
+            "server_version": __version__,
             "opencode_binary": OPENCODE_BIN,
             "resolved_binary": resolved_binary,
             "opencode_version": version,
             "model": controller.model_policy.default,
+            # None: OpenCode could not be asked.
+            "model_available": None if model_problem is None else not model_problem,
             "model_policy": controller.model_policy.as_dict(),
             "config_path": str(OPENCODE_CONFIG),
             "config_exists": OPENCODE_CONFIG.is_file(),
@@ -1674,7 +1696,7 @@ async def _mcp_warning(access: Sequence[str] | None) -> dict[str, str]:
     if not names:
         return {}
     try:
-        known = await controller.mcp_servers()
+        known = await controller.mcp_servers(names)
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
         return {"warning": f"could not check the MCP servers: {str(exc)[:200]}"}
     problems = [
@@ -1935,37 +1957,22 @@ def _refresh_profiles() -> None:
             log.warning("Managed profiles %s: %s", outcome, ", ".join(names))
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Parse arguments and run the MCP server on the selected transport."""
-    parser = argparse.ArgumentParser(description="Subcontractor MCP server")
-    parser.add_argument(
-        "--transport",
-        default=os.environ.get("MCP_TRANSPORT", "stdio"),
-        choices=["stdio", "sse", "streamable-http"],
-    )
-    parser.add_argument("--host", default=os.environ.get("MCP_HOST", "127.0.0.1"))
-    parser.add_argument(
-        "--port", type=int, default=int(os.environ.get("MCP_PORT", "8090"))
-    )
-    args = parser.parse_args(argv)
+def serve(transport: str, host: str = "127.0.0.1", port: int = 8090) -> None:
+    """Run the MCP server on the selected transport until it is stopped."""
     _refresh_profiles()
 
-    if args.transport == "stdio":
+    if transport == "stdio":
         mcp.run(transport="stdio")
-    elif args.transport == "sse":
-        mcp.run(transport="sse", host=args.host, port=args.port)
+    elif transport == "sse":
+        mcp.run(transport="sse", host=host, port=port)
     else:
         # Stateless single-exchange HTTP: matches spec 2026-07-28 core and
         # works behind round-robin gateways / ChatGPT connectors.
         config = uvicorn.Config(
-            mcp.streamable_http_app(stateless_http=True, host=args.host),
-            host=args.host,
-            port=args.port,
+            mcp.streamable_http_app(stateless_http=True, host=host),
+            host=host,
+            port=port,
             log_level=mcp.settings.log_level.lower(),
             timeout_graceful_shutdown=_DRAIN_TIMEOUT_S,
         )
         asyncio.run(_HttpServer(config).serve())
-
-
-if __name__ == "__main__":
-    sys.exit(main())

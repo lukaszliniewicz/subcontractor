@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from controller import OpenCodeController, RunState
+from subcontractor.controller import OpenCodeController, RunState
 
 if TYPE_CHECKING:
     from pathlib import Path

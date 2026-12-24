@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import (
+from subcontractor.controller import (
     DATABASE_SEPARATE,
     DATABASE_SHARED,
     OpenCodeController,
@@ -190,7 +190,7 @@ def test_versions_without_the_setting_skip_runs_kept_elsewhere(
 async def test_configure_service_sets_the_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = _controller(tmp_path)
     monkeypatch.setattr(server, "controller", controller)

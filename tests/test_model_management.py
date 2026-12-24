@@ -10,10 +10,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from controller import OpenCodeController, RunState
-from model_policy import ModelPolicy, model_body, validate_model
-from profile_store import ProfileStore
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.model_policy import ModelPolicy, model_body, validate_model
+from subcontractor.profile_store import ProfileStore
+from subcontractor.state_store import RunStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -248,7 +248,7 @@ async def test_model_controls_and_profile_crud_over_mcp_facade(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "server" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415 - fixture imports the live facade under test
+    from subcontractor import server  # noqa: PLC0415 - fixture imports the live facade under test
 
     c = OpenCodeController(
         "opencode",
@@ -348,7 +348,7 @@ async def test_unpinned_reusable_profile_inherits_saved_default(
         "OPENCODE_SUBAGENTS_STATE_PATH",
         str(tmp_path / "module" / "runs.sqlite3"),
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     directory = tmp_path / "profiles"
     ProfileStore(directory).create(
@@ -405,7 +405,7 @@ async def test_project_specific_agent_model_overrides_global_default(
         "OPENCODE_SUBAGENTS_STATE_PATH",
         str(tmp_path / "server" / "runs.sqlite3"),
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     project = tmp_path / "project"
     (project / ".opencode" / "agent").mkdir(parents=True)
@@ -485,7 +485,7 @@ async def test_internal_primary_agents_are_not_advertised_as_entry_points(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "internal" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = OpenCodeController("opencode", DEEPSEEK)
     monkeypatch.setattr(server, "controller", controller)
@@ -507,7 +507,7 @@ def test_host_ceiling_filters_discovered_profile_models_without_startup_failure(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     folder = tmp_path / "agents"
     folder.mkdir()
@@ -669,7 +669,7 @@ async def test_live_registry_builtin_default_is_not_mislabelled(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "service" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = OpenCodeController(
         "opencode", DEEPSEEK, allowed_models=[DEEPSEEK, MUSE]

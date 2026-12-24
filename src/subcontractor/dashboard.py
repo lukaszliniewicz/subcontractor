@@ -54,7 +54,7 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from operations import (
+from subcontractor.operations import (
     DEFAULT_DISMISS_MESSAGE,
     DELIVERIES,
     MAX_DISMISS_MESSAGE_CHARS,
@@ -67,8 +67,8 @@ if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-    from controller import OpenCodeController
-    from operations import RunOperations
+    from subcontractor.controller import OpenCodeController
+    from subcontractor.operations import RunOperations
 
     type _Action = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 

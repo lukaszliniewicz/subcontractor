@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, NamedTuple, cast
 
-from child_agents import READ_ONLY_SUBAGENTS
+from subcontractor.child_agents import READ_ONLY_SUBAGENTS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence

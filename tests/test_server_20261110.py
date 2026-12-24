@@ -13,10 +13,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from controller import OpenCodeController, RunState
+from subcontractor.controller import OpenCodeController, RunState
 
 if TYPE_CHECKING:
-    from controller import RunPhase
+    from subcontractor.controller import RunPhase
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:  # noqa: AN
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "state" / "runs.sqlite3")
     )
-    server = importlib.import_module("server")
+    server = importlib.import_module("subcontractor.server")
     monkeypatch.setattr(server, "OPENCODE_AGENT_DIRS", (tmp_path / "no-agents",))
     monkeypatch.setattr(server, "OPENCODE_CONFIG", tmp_path / "no-config.json")
     monkeypatch.setattr(server, "OPENCODE_CONFIG_JSONC", tmp_path / "no-config.jsonc")
@@ -96,6 +96,9 @@ async def test_doctor_reports_retained_failure_separately_from_api_health(
     monkeypatch.setattr(controller, "health", probe)
     jobs_api = AsyncMock(return_value=False)
     monkeypatch.setattr(controller, "background_job_api_available", jobs_api)
+    offered = AsyncMock(return_value={"opencode/gratis": frozenset()})
+    monkeypatch.setattr(controller, "model_catalogue", offered)
+    controller._free_models = frozenset({"opencode/gratis"})
     monkeypatch.setattr(service, "controller", controller)
     process = Mock(returncode=0, communicate=AsyncMock(return_value=(b"2.3\n", b"")))
     monkeypatch.setattr(
@@ -103,7 +106,12 @@ async def test_doctor_reports_retained_failure_separately_from_api_health(
     )
 
     result = json.loads(await service.doctor())
+    assert result["ok"] is True
     assert result["api_ok"] is True
+    assert result["model_available"] is False
+    [problem] = result["problems"]
+    assert controller.model_policy.default in problem
+    assert "opencode/gratis" in problem
     assert result["background_jobs_api"] is False
     [failure] = result["recent_failed_runs"]
     assert failure["run_id"] == "run_failed"
@@ -111,6 +119,18 @@ async def test_doctor_reports_retained_failure_separately_from_api_health(
     assert "path" not in failure
     probe.assert_awaited_once()
     jobs_api.assert_awaited_once()
+
+    # Whether Codex can be used is another question than whether it is named.
+    controller.model_policy.default = "codex/some-model"
+    result = json.loads(await service.doctor())
+    assert result["model_available"] is False
+    assert "Codex, which is off" in result["problems"][0]
+    controller.codex_enabled = True
+    assert json.loads(await service.doctor())["model_available"] is None
+    offered.return_value = {"codex/other-model": frozenset()}
+    assert json.loads(await service.doctor())["model_available"] is False
+    offered.return_value = {"codex/some-model": frozenset()}
+    assert json.loads(await service.doctor())["model_available"] is True
 
 
 @pytest.mark.asyncio

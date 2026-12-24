@@ -17,8 +17,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from profile_rules import normalise_mcp, permission_rules
-from profile_uses import ProfileUse, UseRegistry
+from subcontractor.profile_rules import normalise_mcp, permission_rules
+from subcontractor.profile_uses import ProfileUse, UseRegistry
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -82,7 +82,7 @@ def _profile_document(  # noqa: PLR0913 - explicit profile fields
         f"steps: {steps}",
     ]
     if model is not None:
-        from model_policy import validate_model  # noqa: PLC0415
+        from subcontractor.model_policy import validate_model  # noqa: PLC0415
 
         frontmatter.append(f"model: {json.dumps(validate_model(model))}")
     rules = permission_rules(read_only=read_only, mcp=mcp)

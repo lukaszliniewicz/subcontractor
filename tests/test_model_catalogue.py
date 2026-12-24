@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from controller import OpenCodeController
-from model_policy import ModelPolicy
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController, _free_models
+from subcontractor.model_policy import ModelPolicy
+from subcontractor.state_store import RunStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -276,7 +276,7 @@ def _warming_controller(
 
     monkeypatch.setattr(controller, "_request", request)
     if not real_sleep:
-        monkeypatch.setattr("controller.asyncio.sleep", no_sleep)
+        monkeypatch.setattr("subcontractor.controller.asyncio.sleep", no_sleep)
     return controller, calls
 
 
@@ -382,3 +382,58 @@ def test_catalogue_settle_must_be_finite() -> None:
     """A non-finite settle window would poll forever."""
     with pytest.raises(ValueError, match="catalogue_settle_s"):
         OpenCodeController("opencode", DEEPSEEK, catalogue_settle_s=math.inf)
+
+
+@pytest.mark.asyncio
+async def test_a_model_may_still_be_loading_just_after_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenCode answers before its lists are complete, which is not a refusal."""
+    late = [*NATIVE_MODELS, {**NATIVE_MODELS[0], "providerID": "late", "id": "model"}]
+    controller, calls = _warming_controller(
+        monkeypatch, [NATIVE_MODELS, NATIVE_MODELS, late], model_access="catalogue"
+    )
+    controller._backend_started_at = time.time()
+    assert await controller.select_model("late/model") == "late/model"
+    assert len(calls) == 3
+    # Later, a model that is not there does not exist.
+    controller._backend_started_at = time.time() - 60
+    with pytest.raises(ValueError, match="not reported"):
+        await controller.select_model("late/other")
+
+
+@pytest.mark.asyncio
+async def test_mcp_servers_may_still_be_connecting_just_after_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same holds for the servers a profile names."""
+
+    def listed(state: str) -> list[dict[str, Any]]:
+        return [{"name": "tracker", "status": {"status": state}}]
+
+    controller, calls = _warming_controller(
+        monkeypatch, [[], listed("connecting"), listed("connected")]
+    )
+    controller._backend_started_at = time.time()
+    assert await controller.mcp_servers(["tracker"]) == {"tracker": "connected"}
+    assert len(calls) == 3
+
+
+def _priced(model: str, price: float) -> dict[str, Any]:
+    return {"_model": model, "cost": [{"input": price, "output": price}]}
+
+
+def test_zero_prices_mean_free_only_where_prices_are_given() -> None:
+    """A subscription also reports zeros; OpenCode's own service does not."""
+    records = [
+        _priced("plan/a", 0),
+        _priced("shop/a", 0),
+        _priced("shop/b", 2),
+        # All there is to see without an account.
+        _priced("opencode/a-free", 0),
+    ]
+    assert _free_models(records) == {"shop/a", "opencode/a-free"}
+    assert _free_models([*records, _priced("opencode/b", 1)]) == {
+        "shop/a",
+        "opencode/a-free",
+    }

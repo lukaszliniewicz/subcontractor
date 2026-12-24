@@ -11,13 +11,13 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import (
+from subcontractor.controller import (
     _INITIAL_PROMPT_ADMISSION_GRACE_S,
     _PROMPT_TIMEOUT_S,
     OpenCodeController,
 )
-from profile_store import ProfileStore
-from state_store import RunStore
+from subcontractor.profile_store import ProfileStore
+from subcontractor.state_store import RunStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -78,7 +78,7 @@ async def _launch(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     profiles = ProfileStore(tmp_path / "profiles")
     profiles.create("reviewer", "Review", "No edits")

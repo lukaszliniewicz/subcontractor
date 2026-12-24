@@ -7,18 +7,18 @@ import contextlib
 import os
 import signal
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 
-from controller import _free_port  # pyright: ignore[reportPrivateUsage]
+from subcontractor.controller import _free_port  # pyright: ignore[reportPrivateUsage]
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from pathlib import Path
 
-_REPO = Path(__file__).resolve().parent.parent
+
 # The service needs about 3.5 s: 3 s for the stream, the rest to clean up.
 _STOP_LIMIT_S = 20
 
@@ -41,7 +41,9 @@ async def _service(port: int, home: Path) -> AsyncGenerator[asyncio.subprocess.P
     }
     process = await asyncio.create_subprocess_exec(
         sys.executable,
-        str(_REPO / "server.py"),
+        "-m",
+        "subcontractor",
+        "serve",
         *("--transport", "streamable-http", "--port", str(port)),
         cwd=home,
         env=env,

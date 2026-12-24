@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController
+from subcontractor.controller import OpenCodeController
 from tests.test_two_client_http import OpenCodeStub, call_tool
 
 if TYPE_CHECKING:
@@ -26,7 +26,7 @@ async def test_twenty_concurrent_roots_share_one_bounded_controller(
     """Many client sessions never overbook the root limit or cancel neighbours."""
     state = tmp_path / "state" / "runs.sqlite3"
     monkeypatch.setenv("OPENCODE_SUBAGENTS_STATE_PATH", str(state))
-    server = importlib.import_module("server")
+    server = importlib.import_module("subcontractor.server")
     controller = OpenCodeController(
         "opencode",
         "provider/model",

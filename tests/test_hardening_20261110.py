@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController, RunState
+from subcontractor.controller import OpenCodeController, RunState
 
 
 class Reply:

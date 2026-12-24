@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, TypedDict
 if TYPE_CHECKING:
     from typing import Any
 
-    from usage import Sums, UsageObservation
+    from subcontractor.usage import Sums, UsageObservation
 
 
 class OpenCodeProcessObservation(TypedDict):

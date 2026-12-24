@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from controller import OpenCodeController, RunState
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.state_store import RunStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -167,7 +167,7 @@ async def test_mcp_lifespan_starts_and_stops_monitor(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    server = importlib.import_module("server")
+    server = importlib.import_module("subcontractor.server")
     controller = OpenCodeController(
         "opencode",
         "provider/model",

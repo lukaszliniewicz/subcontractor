@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 if TYPE_CHECKING:
-    from state_store import RunStore
+    from subcontractor.state_store import RunStore
 
 KINDS = ("input", "output", "reasoning", "cache_read", "cache_write")
 # Ledger minutes kept; the dashboard shows the last hour and the last day.

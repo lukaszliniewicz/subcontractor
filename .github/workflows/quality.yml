@@ -32,8 +32,20 @@ jobs:
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync basedpyright
       - run: uv run --no-sync pytest -q
-      - run: uv export --locked --no-dev --format requirements-txt -o /tmp/subcontractor-runtime.txt
+      - run: uv export --locked --no-dev --no-emit-project --format requirements-txt -o /tmp/subcontractor-runtime.txt
       - run: uv run --no-sync pip-audit -r /tmp/subcontractor-runtime.txt --disable-pip --progress-spinner off
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.7"
+          enable-cache: true
+      - run: uv sync --locked --group dev --python 3.14
+      - run: uv run --no-sync pytest -q
 
   frontend:
     runs-on: ubuntu-latest
@@ -43,4 +55,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npx --yes @biomejs/biome@2.6.5 ci dashboard_static
+      - run: npx --yes @biomejs/biome@2.6.5 ci src/subcontractor/dashboard_static

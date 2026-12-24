@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController
+from subcontractor.controller import OpenCodeController
 from tests.test_two_client_http import ApiReply, OpenCodeStub, call_tool
 
 if TYPE_CHECKING:
@@ -57,7 +57,7 @@ async def test_two_client_permission_reply_and_restart_recovery(
     """Separate clients handle permission requests then recover one durable run."""
     state = tmp_path / "state" / "runs.sqlite3"
     monkeypatch.setenv("OPENCODE_SUBAGENTS_STATE_PATH", str(state))
-    server = importlib.import_module("server")
+    server = importlib.import_module("subcontractor.server")
     first = OpenCodeController("opencode", "provider/model", state_path=state)
     backend = PermissionStub()
     monkeypatch.setattr(first, "_ensure_server", AsyncMock())

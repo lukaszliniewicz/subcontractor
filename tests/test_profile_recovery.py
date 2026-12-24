@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from profile_store import ProfileStore
+from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -21,7 +21,7 @@ import os
 import signal
 import sys
 from pathlib import Path
-from profile_store import ProfileStore
+from subcontractor.profile_store import ProfileStore
 
 folder = Path(sys.argv[1])
 operation = sys.argv[2]
@@ -167,7 +167,7 @@ def test_large_multibyte_profile_journal_recovers_after_sigkill(tmp_path: Path) 
     script = """
 import os, signal, sys
 from pathlib import Path
-from profile_store import ProfileStore
+from subcontractor.profile_store import ProfileStore
 store = ProfileStore(Path(sys.argv[1]))
 def kill(stage):
     if stage == 'after_journal':

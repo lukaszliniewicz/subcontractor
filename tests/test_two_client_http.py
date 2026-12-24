@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController
+from subcontractor.controller import OpenCodeController
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -144,7 +144,7 @@ async def test_two_clients_share_runs_without_cross_cancellation(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "imports" / "runs.db")
     )
-    server = importlib.import_module("server")
+    server = importlib.import_module("subcontractor.server")
     controller = OpenCodeController(
         "opencode", "provider/model", state_path=tmp_path / "test" / "runs.db"
     )

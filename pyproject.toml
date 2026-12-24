@@ -1,6 +1,6 @@
 [project]
 name = "subcontractor"
-version = "0.12.0"
+dynamic = ["version"]
 description = "MCP server that hands work to coding agents (OpenCode for now) and supervises them"
 readme = "README.md"
 license = "MIT"
@@ -13,8 +13,19 @@ dependencies = [
     "uvicorn>=0.52,<1",
 ]
 
-[tool.uv]
-package = false
+[project.scripts]
+subcontractor = "subcontractor.cli:main"
+
+[project.urls]
+Repository = "https://github.com/lukaszliniewicz/subcontractor"
+Issues = "https://github.com/lukaszliniewicz/subcontractor/issues"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/subcontractor/__init__.py"
 
 [tool.ruff]
 target-version = "py312"
@@ -26,7 +37,7 @@ select = ["ALL"]
 ignore = ["COM812", "CPY001"]
 
 [tool.ruff.lint.per-file-ignores]
-"controller.py" = ["ASYNC109", "C901", "D102", "D107", "E501", "EM101", "EM102", "PLR0911", "PLR0912", "PLR0915", "S101", "SIM105", "TC003", "TRY003", "TRY004", "FURB171"]
+"src/subcontractor/controller.py" = ["ASYNC109", "C901", "D102", "D107", "E501", "EM101", "EM102", "PLR0911", "PLR0912", "PLR0915", "S101", "SIM105", "TC003", "TRY003", "TRY004", "FURB171"]
 "tests/**/*.py" = ["D100", "D103", "PLR2004", "S101", "S108", "SLF001"]
 
 [tool.ruff.lint.pydocstyle]

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
-    from state_store import RunStore
+    from subcontractor.state_store import RunStore
 
     # Launchable "provider/model" IDs reported by OpenCode, each mapped to the
     # reasoning variants it advertises (used to validate "#variant" suffixes).
