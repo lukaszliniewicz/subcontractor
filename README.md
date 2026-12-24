@@ -125,8 +125,9 @@ a single run. Models of the Codex CLI [work too](docs/models.md#runs-in-codex).
 - **The agents work with your rights.** They can run commands and change files,
   within what OpenCode's permission settings allow. `plan` has no tools for editing
   your files, but it can run commands, and a command can change them. A
-  [read-only profile](docs/profiles.md) has no tools for either. For code or tasks
-  you don't trust, use a container or a separate account.
+  [read-only profile](docs/profiles.md) has no tools for either, but forbid its
+  subagents too, as they may have them. For code or tasks you don't trust, use a
+  container or a separate account.
 - **The service has no sign-in.** It listens on this machine only, but any user or
   program on it can reach it. Don't expose the port to a network without something in
   front of it that checks who is calling.
