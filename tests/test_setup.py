@@ -451,6 +451,26 @@ async def test_another_model_needs_no_restart(
 
 
 @pytest.mark.asyncio
+async def test_another_server_is_not_taken_for_the_installed_one(
+    home: Path,
+    service: Service,
+    systemctl: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model would be saved in the wrong one."""
+    _program(home / "bin" / "opencode", "opencode v2.6.6")
+    unit = installer.unit_path()
+    unit.parent.mkdir(parents=True)
+    unit.write_text(installer.unit_text(["/subcontractor"], "/opencode", _options()))
+    before = service.policy()
+    monkeypatch.setattr(installer, "_service_is_active", lambda: False)
+    for options in (_options(model=HY4), _options()):
+        with pytest.raises(SetupError, match="did not install"):
+            await installer.set_up(options, lambda _line: None)
+    assert (service.policy(), systemctl) == (before, [])
+
+
+@pytest.mark.asyncio
 async def test_a_unit_that_someone_wrote_is_left_alone(
     home: Path, service: Service, systemctl: list[str]
 ) -> None:

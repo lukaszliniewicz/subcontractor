@@ -167,6 +167,14 @@ def has_user_services() -> bool:
     return _systemctl("show-environment").returncode == 0
 
 
+def _service_is_active() -> bool:
+    """Whether systemd runs the installed service."""
+    return (
+        has_user_services()
+        and _systemctl("is-active", "--quiet", UNIT_NAME).returncode == 0
+    )
+
+
 def _change_service(*arguments: str) -> None:
     done = _systemctl(*arguments)
     if done.returncode != 0:
@@ -198,7 +206,7 @@ async def _refuse_unsafe_restart(installed: int, options: Options) -> None:
         raise SetupError(message)
     if await is_subcontractor(service_url(installed)):
         await _refuse_while_busy(service_url(installed))
-    elif _systemctl("is-active", "--quiet", UNIT_NAME).returncode == 0:
+    elif _service_is_active():
         message = (
             f"the installed service runs but does not answer on port {installed}, so "
             "setup cannot tell whether agents are at work. Stop it first: "
@@ -424,6 +432,12 @@ async def set_up(options: Options, say: Callable[[str], None]) -> None:
     installed = installed_ports()
     if running and installed is None:
         say(f"Service: already running on port {options.port}, left as it is")
+    elif running and not _service_is_active():
+        message = (
+            f"a Subcontractor that setup did not install answers on port "
+            f"{options.port}. Stop it, or choose another port with --port"
+        )
+        raise SetupError(message)
     elif running and options.model and await _is_current(url, options):
         # Another model needs no restart, which active runs would forbid.
         say(f"Service: running on port {options.port}")

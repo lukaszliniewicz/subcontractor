@@ -24,7 +24,7 @@ start of the computer.
 
 Most of what you may want to change while working is in the dashboard's *Settings* or
 in the tools `configure_service` and `configure_models`. The rest are environment
-variables. For the installed service, put them into an override, then restart it:
+variables. For the installed service, put them into an override:
 
 ```bash
 systemctl --user edit subcontractor
@@ -34,6 +34,11 @@ systemctl --user edit subcontractor
 [Service]
 Environment=OPENCODE_SUBAGENTS_ALLOWED_ROOTS=%h/projects
 ```
+
+They apply after `systemctl --user restart subcontractor`. A restart interrupts runs at
+work, so wait until there are none. The ports are the exception: the service gets them
+from setup, so change them with `subcontractor setup --port ... --dashboard-port ...`
+(`--dashboard-port 0` turns the dashboard off).
 
 They keep the prefix of the project's first name.
 
@@ -102,10 +107,11 @@ it:
   machine or a hosted client, put a tunnel or proxy that checks who is calling in
   front of it, and never bind it to a public address.
 - **An agent works with your rights.** That includes shell commands, which `plan` may
-  run too; only a [read-only profile](profiles.md) has none. `OPENCODE_SUBAGENTS_ALLOWED_ROOTS`, a list of
-  folders parted by colons, limits where a run may start. It does not limit what its
-  commands can reach. For tasks you do not trust, use a separate account, a container
-  or another sandbox.
+  run too. A [read-only profile](profiles.md) has none, but its `explore` subagent may,
+  unless you start the run with `subagents="none"`. `OPENCODE_SUBAGENTS_ALLOWED_ROOTS`,
+  a list of folders parted by colons, limits where a run may start. It does not limit
+  what its commands can reach. For tasks you do not trust, use a separate account, a
+  container or another sandbox.
 - **Permissions follow OpenCode's configuration.** When an agent asks, *always* saves
   a lasting rule for that project.
 - **Cancelling is checked.** `cancel_agent` stops the run, its subagents and the

@@ -61,8 +61,9 @@ the default and the fallbacks have to be on the list.
 | `fallback_models` | Replace the fallbacks, in order |
 | `expected_revision` | Refuse the change if somebody else has made one since you read revision N |
 
-Changes are saved and apply to new runs. Every connected client can make them. To set a
-limit that no client can change, put `OPENCODE_SUBAGENTS_MODEL_CEILING` into the
+Changes are saved and apply to new runs. The fallbacks also apply to runs at work, except
+to those that were started with their own. Every connected client can change all of this.
+To set a limit that no client can change, put `OPENCODE_SUBAGENTS_MODEL_CEILING` into the
 service's environment.
 
 Providers that only a project's own `opencode.json` defines are not seen yet.
