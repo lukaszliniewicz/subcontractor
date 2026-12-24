@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from subcontractor.controller import OpenCodeController
+from subcontractor.controller import OpenCodeController, _free_models
 from subcontractor.model_policy import ModelPolicy
 from subcontractor.state_store import RunStore
 
@@ -417,3 +417,23 @@ async def test_mcp_servers_may_still_be_connecting_just_after_the_start(
     controller._backend_started_at = time.time()
     assert await controller.mcp_servers(["tracker"]) == {"tracker": "connected"}
     assert len(calls) == 3
+
+
+def _priced(model: str, price: float) -> dict[str, Any]:
+    return {"_model": model, "cost": [{"input": price, "output": price}]}
+
+
+def test_zero_prices_mean_free_only_where_prices_are_given() -> None:
+    """A subscription also reports zeros; OpenCode's own service does not."""
+    records = [
+        _priced("plan/a", 0),
+        _priced("shop/a", 0),
+        _priced("shop/b", 2),
+        # All there is to see without an account.
+        _priced("opencode/a-free", 0),
+    ]
+    assert _free_models(records) == {"shop/a", "opencode/a-free"}
+    assert _free_models([*records, _priced("opencode/b", 1)]) == {
+        "shop/a",
+        "opencode/a-free",
+    }

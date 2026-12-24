@@ -44,7 +44,7 @@ def resolve_opencode_binary() -> str:
 
 
 def _output(*command: str) -> str:
-    """What a command prints, or nothing when it cannot be run."""
+    """What a command prints; raises when it cannot be run."""
     try:
         done = subprocess.run(  # noqa: S603 - the operator's own OpenCode
             command,
@@ -54,8 +54,12 @@ def _output(*command: str) -> str:
             timeout=_PROBE_TIMEOUT_S,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
+    except subprocess.TimeoutExpired as exc:
+        message = f"{command[0]} did not answer within {_PROBE_TIMEOUT_S} s"
+        raise OpenCodeProblemError(message) from exc
+    except OSError as exc:
+        message = f"{command[0]} cannot be run: {exc.strerror or exc}"
+        raise OpenCodeProblemError(message) from exc
     return done.stdout.decode("utf-8", "replace")
 
 
@@ -65,32 +69,38 @@ def _can_serve(binary: str) -> bool:
     return "--hostname" in usage and "--port" in usage
 
 
+def _usable_version(binary: str) -> str:
+    """The version of an OpenCode that this service can use; raises otherwise."""
+    version = _VERSION_RE.search(_output(binary, "--version"))
+    if version is not None and int(version[1]) < MIN_MAJOR_VERSION:
+        message = (
+            f"{binary} is OpenCode {version[0]}, and Subcontractor needs "
+            f"version {MIN_MAJOR_VERSION}. Run 'opencode upgrade'."
+        )
+        raise OpenCodeProblemError(message)
+    if version is None or not _can_serve(binary):
+        message = (
+            f"{binary} is not OpenCode's command line (the desktop app has the "
+            f"same name). {INSTALL_HINT}."
+        )
+        raise OpenCodeProblemError(message)
+    return version[0].removeprefix("v")
+
+
 def find_opencode() -> tuple[str, str]:
     """Return the path and version of an OpenCode that this service can use."""
-    first = resolve_opencode_binary()
-    candidates = [first]
+    candidates = [resolve_opencode_binary()]
     if not os.environ.get("OPENCODE_SUBAGENTS_BIN", "").strip():
         candidates.append(str(_local_install()))
-    present = [name for name in dict.fromkeys(candidates) if shutil.which(name)]
-    if not present:
-        message = f"OpenCode was not found. {INSTALL_HINT}."
-        raise OpenCodeProblemError(message)
-    for binary in present:
-        version = _VERSION_RE.search(_output(binary, "--version"))
-        if version is None or not _can_serve(binary):
+    problem = OpenCodeProblemError(f"OpenCode was not found. {INSTALL_HINT}.")
+    for binary in dict.fromkeys(candidates):
+        if not shutil.which(binary):
             continue
-        if int(version[1]) < MIN_MAJOR_VERSION:
-            message = (
-                f"{binary} is OpenCode {version[0]}, and Subcontractor needs "
-                f"version {MIN_MAJOR_VERSION}. Run 'opencode upgrade'."
-            )
-            raise OpenCodeProblemError(message)
-        return binary, version[0].removeprefix("v")
-    message = (
-        f"{present[0]} is not OpenCode's command line (the desktop app has the "
-        f"same name). {INSTALL_HINT}."
-    )
-    raise OpenCodeProblemError(message)
+        try:
+            return binary, _usable_version(binary)
+        except OpenCodeProblemError as exc:
+            problem = exc
+    raise problem
 
 
 def last_words(lines: list[str]) -> str:

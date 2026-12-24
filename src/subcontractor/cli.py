@@ -75,6 +75,9 @@ async def _doctor_report(port: int) -> int:
         return _fail(f"no service answers at {url}. Start it with: subcontractor setup")
     report = await call(url, "doctor")
     problems: list[str] = report.get("problems") or []
+    if not problems and report.get("api_ok") is False:
+        # Services before 0.13 do not list problems.
+        problems = [report.get("api_error") or "OpenCode does not answer"]
     _say(f"Subcontractor {report.get('server_version')} at {url}")
     _say(f"OpenCode: {report.get('opencode_version') or 'not found'}")
     _say(f"Default model: {report.get('model')}")
@@ -114,16 +117,22 @@ def _wait(args: argparse.Namespace) -> int:
     return wait_for_run.run(args)
 
 
-def _add_port(parser: argparse.ArgumentParser) -> None:
+def _add_port(parser: argparse.ArgumentParser, preset: int) -> None:
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))),
-        help=f"port of the service (default {DEFAULT_PORT})",
+        default=int(os.environ.get("MCP_PORT", str(preset))),
+        help="port of the service (default %(default)s)",
     )
 
 
 def _parser() -> argparse.ArgumentParser:
+    # Without a port, the commands mean the service that setup installed, and
+    # running setup again leaves it where it is.
+    installed, installed_dashboard = installer.installed_ports() or (
+        DEFAULT_PORT,
+        DEFAULT_DASHBOARD_PORT,
+    )
     parser = argparse.ArgumentParser(
         prog="subcontractor",
         description="Hand work to coding agents over MCP, and supervise them.",
@@ -138,12 +147,12 @@ def _parser() -> argparse.ArgumentParser:
         "model can be used, start a short test run and show how to connect a client. "
         "It is safe to run again.",
     )
-    _add_port(setup)
+    _add_port(setup, installed)
     setup.add_argument(
         "--dashboard-port",
         type=int,
-        default=DEFAULT_DASHBOARD_PORT,
-        help=f"port of the dashboard (default {DEFAULT_DASHBOARD_PORT}; 0 for none)",
+        default=installed_dashboard,
+        help="port of the dashboard (default %(default)s; 0 for none)",
     )
     setup.add_argument("--model", help="default model for new runs, as provider/model")
     setup.add_argument(
@@ -152,20 +161,22 @@ def _parser() -> argparse.ArgumentParser:
     setup.set_defaults(run=_setup)
 
     dashboard = commands.add_parser("dashboard", help="open the dashboard, signed in")
-    _add_port(dashboard)
+    _add_port(dashboard, installed)
     dashboard.add_argument(
         "--link", action="store_true", help="print the link instead of opening it"
     )
     dashboard.set_defaults(run=_dashboard)
 
     doctor = commands.add_parser("doctor", help="say what is wrong, if anything")
-    _add_port(doctor)
+    _add_port(doctor, installed)
     doctor.set_defaults(run=_doctor)
 
     wait = commands.add_parser(
         "wait", help="wait for a run, for use as a background job"
     )
     wait_for_run.add_arguments(wait)
+    if "OPENCODE_SUBAGENTS_URL" not in os.environ:
+        wait.set_defaults(url=service_url(installed))
     wait.set_defaults(run=_wait)
 
     serve = commands.add_parser("serve", help="run the server in this terminal")
@@ -176,7 +187,7 @@ def _parser() -> argparse.ArgumentParser:
         help="how clients connect (default streamable-http)",
     )
     serve.add_argument("--host", default=os.environ.get("MCP_HOST", "127.0.0.1"))
-    _add_port(serve)
+    _add_port(serve, DEFAULT_PORT)
     serve.add_argument(
         "--dashboard-port",
         type=int,

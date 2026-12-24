@@ -120,6 +120,18 @@ async def test_doctor_reports_retained_failure_separately_from_api_health(
     probe.assert_awaited_once()
     jobs_api.assert_awaited_once()
 
+    # Whether Codex can be used is another question than whether it is named.
+    controller.model_policy.default = "codex/some-model"
+    result = json.loads(await service.doctor())
+    assert result["model_available"] is False
+    assert "Codex, which is off" in result["problems"][0]
+    controller.codex_enabled = True
+    assert json.loads(await service.doctor())["model_available"] is None
+    offered.return_value = {"codex/other-model": frozenset()}
+    assert json.loads(await service.doctor())["model_available"] is False
+    offered.return_value = {"codex/some-model": frozenset()}
+    assert json.loads(await service.doctor())["model_available"] is True
+
 
 @pytest.mark.asyncio
 async def test_attention_wait_allows_longer_budget_without_changing_activity_limit(

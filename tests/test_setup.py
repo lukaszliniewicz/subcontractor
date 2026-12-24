@@ -44,6 +44,7 @@ def _model(
         "tools": True,
         "cost_per_mtok": {"input": price, "output": price},
         "released": released,
+        "variants": ["high", "low"],
     }
 
 
@@ -62,26 +63,40 @@ class Service:
         """Start as a healthy service with free models and nothing to do."""
         self.running = True
         self.model_available: bool | None = True
+        self.api_ok = True
+        # Zero until somebody changes the model settings.
+        self.revision = 0
+        self.fallbacks: list[str] = []
+        self.stops = True
+        self.port = 8090
         self.models = [_model(HY4), _model(DEEPSEEK), _model("opencode/new-free")]
         self.active: list[dict[str, str]] = []
         self.trial: dict[str, Any] = {"status": "completed", "run_id": "run_1"}
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def is_up(self, _url: str) -> bool:
-        """Answer the probe."""
-        return self.running
+    async def is_up(self, url: str) -> bool:
+        """Answer the probe, on the port it listens on."""
+        return self.running and f":{self.port}/" in url
 
     async def call(self, _url: str, tool: str, **arguments: Any) -> dict[str, Any]:  # noqa: ANN401
         """Answer one tool call."""
         self.calls.append((tool, arguments))
         match tool:
             case "doctor":
-                available = self.model_available
-                return {"ok": True, "model": GO, "model_available": available}
+                return {
+                    "ok": True,
+                    "api_ok": self.api_ok,
+                    "model": GO,
+                    "model_available": self.model_available,
+                    "model_policy": {
+                        "revision": self.revision,
+                        "fallback_models": self.fallbacks,
+                    },
+                }
             case "list_models":
                 return {"available": self.models}
             case "find_models":
-                wanted = arguments["query"].partition("#")[0]
+                wanted = arguments["query"]
                 found = [entry for entry in self.models if entry["model"] == wanted]
                 return {"models": found, "did_you_mean": [DEEPSEEK]}
             case "list_runs":
@@ -90,7 +105,8 @@ class Service:
             case "run_agent":
                 return self.trial
             case _:
-                return {"ok": True}
+                status = "cancelled" if self.stops else "cancel_unconfirmed"
+                return {"ok": True, "status": status}
 
     def policy(self) -> dict[str, Any] | None:
         """What setup asked configure_models for, if anything."""
@@ -122,8 +138,12 @@ def systemctl(monkeypatch: pytest.MonkeyPatch, service: Service) -> list[str]:
     asked: list[str] = []
 
     def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+        if arguments[0] == "is-active":
+            return subprocess.CompletedProcess([], int(not service.running), "", "")
         asked.append(" ".join(arguments))
-        service.running = service.running or arguments[0] == "restart"
+        if arguments[0] == "restart":
+            service.running = True
+            service.port, _ = installer.installed_ports() or (0, 0)
         return subprocess.CompletedProcess([], 0, "", "")
 
     monkeypatch.setattr(installer, "_systemctl", run)
@@ -158,6 +178,31 @@ def test_an_old_opencode_is_refused(home: Path) -> None:
     """Version 1 has another API."""
     _program(home / "bin" / "opencode", "1.14.2")
     with pytest.raises(opencode_binary.OpenCodeProblemError, match="needs version 2"):
+        opencode_binary.find_opencode()
+
+
+def test_a_usable_opencode_is_found_behind_an_old_one(home: Path) -> None:
+    """The search goes on; what someone configured is the only candidate."""
+    old = _program(home / "bin" / "opencode", "1.14.2")
+    local = _program(home / ".opencode" / "bin" / "opencode", "opencode v2.6.6")
+    assert opencode_binary.find_opencode() == (str(local), "2.6.6")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("OPENCODE_SUBAGENTS_BIN", str(old))
+        with pytest.raises(opencode_binary.OpenCodeProblemError, match="needs version"):
+            opencode_binary.find_opencode()
+
+
+def test_a_broken_opencode_is_not_mistaken_for_the_desktop_app(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What went wrong is said as it was."""
+    program = _program(home / "bin" / "opencode", "unused")
+    program.write_text("#!/no/such/interpreter\n")
+    with pytest.raises(opencode_binary.OpenCodeProblemError, match="cannot be run"):
+        opencode_binary.find_opencode()
+    program.write_text("#!/bin/sh\nexec /bin/sleep 5\n")
+    monkeypatch.setattr(opencode_binary, "_PROBE_TIMEOUT_S", 0.2)
+    with pytest.raises(opencode_binary.OpenCodeProblemError, match="did not answer"):
         opencode_binary.find_opencode()
 
 
@@ -203,6 +248,7 @@ async def test_an_unusable_default_gives_way_to_a_free_model(service: Service) -
         "allowed_models": [DEEPSEEK, HY4],
         "default_model": DEEPSEEK,
         "fallback_models": [HY4],
+        "expected_revision": 0,
     }
     text = "\n".join(said)
     assert installer.FREE_MODEL_TERMS in text
@@ -245,6 +291,44 @@ async def test_a_chosen_model_must_exist(service: Service) -> None:
     assert policy["default_model"] == f"{HY4}#high"
     with pytest.raises(SetupError, match=f"did you mean {DEEPSEEK}"):
         await installer.set_up(_options(model="opencode/nope"), lambda _line: None)
+    with pytest.raises(SetupError, match="no variant max; it has: high, low"):
+        await installer.set_up(_options(model=f"{HY4}#max"), lambda _line: None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("home")
+async def test_model_settings_that_someone_made_are_kept(service: Service) -> None:
+    """Setup adds what it was asked for and replaces nothing."""
+    service.revision = 7
+    service.fallbacks = ["other/model", HY4]
+    service.model_available = False
+    # The provider of the chosen default may only be slow to connect.
+    with pytest.raises(SetupError, match="cannot be used at the moment"):
+        await installer.set_up(_options(), lambda _line: None)
+    assert service.policy() is None
+    await installer.set_up(_options(model=HY4), lambda _line: None)
+    assert service.policy() == {
+        "add_models": [HY4, "other/model"],
+        "default_model": HY4,
+        "fallback_models": ["other/model"],
+        "expected_revision": 7,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("home")
+async def test_an_older_service_without_opencode_is_not_passed(
+    service: Service, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its "ok" only meant that the program could be started."""
+    service.api_ok = False
+    with pytest.raises(SetupError, match="OpenCode does not"):
+        await installer.set_up(_options(), lambda _line: None)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli, "is_subcontractor", service.is_up)
+        patch.setattr(cli, "call", service.call)
+        assert await cli._doctor_report(8090) == 1
+    assert "Problem: OpenCode does not answer" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio
@@ -253,6 +337,23 @@ async def test_a_failing_test_run_fails_the_setup(service: Service) -> None:
     """Its reason is passed on."""
     service.trial = {"status": "failed", "error": "Model unavailable"}
     with pytest.raises(SetupError, match="Model unavailable"):
+        await installer.set_up(_options(), lambda _line: None)
+    asked = next(arguments for tool, arguments in service.calls if tool == "run_agent")
+    # Another model's answer would prove nothing about this one.
+    assert (asked["model"], asked["fallback_models"]) == (GO, "none")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("home")
+async def test_an_unfinished_test_run_is_stopped(service: Service) -> None:
+    """Left running, it would hold a place and block the next setup."""
+    service.trial = {"status": "running", "run_id": "run_1"}
+    with pytest.raises(SetupError, match="did not finish: still running") as stopped:
+        await installer.set_up(_options(), lambda _line: None)
+    assert ("cancel_agent", {"run_id": "run_1"}) in service.calls
+    assert "run_1" not in str(stopped.value)
+    service.stops = False
+    with pytest.raises(SetupError, match="could not be stopped either: see run run_1"):
         await installer.set_up(_options(), lambda _line: None)
 
 
@@ -266,12 +367,21 @@ async def test_setup_installs_and_removes_the_service(
     """The unit starts this program with the OpenCode that was found."""
     binary = _program(home / "bin" / "opencode", "opencode v2.6.6")
     service.running = False
+    said: list[str] = []
+    await installer.set_up(_options(port=8190), said.append)
+    assert "Open the dashboard:  subcontractor dashboard" in said
     await installer.set_up(_options(port=8190, dashboard_port=0), lambda _line: None)
+    # From now on, no command needs to be told the port, setup included.
+    for command in ("setup", "dashboard", "doctor"):
+        assert cli._parser().parse_args([command]).port == 8190
+    assert cli._parser().parse_args(["setup"]).dashboard_port == 0
+    assert ":8190/" in cli._parser().parse_args(["wait", "run_1"]).url
+    assert cli._parser().parse_args(["serve"]).port == 8090
     unit = home / ".config" / "systemd" / "user" / "subcontractor.service"
     text = unit.read_text()
     assert '"serve" "--port" "8190" "--dashboard-port" "0"' in text
     assert f'"OPENCODE_SUBAGENTS_BIN={binary}"' in text
-    assert systemctl == [
+    assert systemctl == 2 * [
         "daemon-reload",
         "enable subcontractor.service",
         "restart subcontractor.service",
@@ -291,14 +401,48 @@ async def test_setup_never_restarts_under_active_runs(
     _program(home / "bin" / "opencode", "opencode v2.6.6")
     unit = installer.unit_path()
     unit.parent.mkdir(parents=True)
-    unit.write_text("old")
-    service.active = [{"status": "needs_input"}]
-    with pytest.raises(SetupError, match="1 run"):
-        await installer.set_up(_options(), lambda _line: None)
-    assert (unit.read_text(), systemctl) == ("old", [])
+    old = installer.unit_text(["/old/subcontractor"], "/old/opencode", _options())
+    unit.write_text(old)
+    # Moving it to another port restarts it all the same.
+    for port in (8090, 8190):
+        for status in ("needs_input", "cancel_unconfirmed"):
+            service.active = [{"status": status}]
+            with pytest.raises(SetupError, match="1 run"):
+                await installer.set_up(_options(port=port), lambda _line: None)
     service.active = []
-    await installer.set_up(_options(), lambda _line: None)
-    assert "ExecStart" in unit.read_text()
+    # It runs, but nobody can ask it: perhaps its port was changed elsewhere.
+    service.port = 9999
+    with pytest.raises(SetupError, match="does not answer on port 8090"):
+        await installer.set_up(_options(), lambda _line: None)
+    # A second service on the port that was asked for is not the installed one.
+    service.port = 8190
+    with pytest.raises(SetupError, match="another Subcontractor"):
+        await installer.set_up(_options(port=8190), lambda _line: None)
+    assert (unit.read_text(), systemctl) == (old, [])
+    service.port = 8090
+    await installer.set_up(_options(port=8190), lambda _line: None)
+    assert '"--port" "8190"' in unit.read_text()
+
+
+@pytest.mark.asyncio
+async def test_a_unit_that_someone_wrote_is_left_alone(
+    home: Path, service: Service, systemctl: list[str]
+) -> None:
+    """The name alone does not make it setup's own."""
+    _program(home / "bin" / "opencode", "opencode v2.6.6")
+    unit = installer.unit_path()
+    unit.parent.mkdir(parents=True)
+    unit.write_text("[Service]\nExecStart=mine\n")
+    said: list[str] = []
+    service.port = 8190
+    await installer.set_up(_options(port=8190), said.append)
+    assert "Open the dashboard:  subcontractor dashboard --port 8190" in said
+    service.running = False
+    with pytest.raises(SetupError, match="not written by setup"):
+        await installer.set_up(_options(), lambda _line: None)
+    with pytest.raises(SetupError, match="not written by setup"):
+        installer.remove(lambda _line: None)
+    assert (unit.read_text(), systemctl) == ("[Service]\nExecStart=mine\n", [])
 
 
 @pytest.mark.asyncio

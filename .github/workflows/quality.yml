@@ -32,7 +32,7 @@ jobs:
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync basedpyright
       - run: uv run --no-sync pytest -q
-      - run: uv export --locked --no-dev --format requirements-txt -o /tmp/subcontractor-runtime.txt
+      - run: uv export --locked --no-dev --no-emit-project --format requirements-txt -o /tmp/subcontractor-runtime.txt
       - run: uv run --no-sync pip-audit -r /tmp/subcontractor-runtime.txt --disable-pip --progress-spinner off
 
   macos:

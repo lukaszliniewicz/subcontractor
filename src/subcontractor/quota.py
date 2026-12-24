@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 GO_PROVIDER = "opencode-go"
+# OpenCode's own service, whose free models need no account.
+FREE_PROVIDER = "opencode"
 CODEX_PROVIDER = "codex"
 _HOUR_MINUTES = 60
 _DAY_MINUTES = 24 * _HOUR_MINUTES

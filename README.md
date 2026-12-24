@@ -677,7 +677,7 @@ uv run ruff format --check .
 uv run basedpyright
 uv run pytest -q
 npx --yes @biomejs/biome@2.6.5 ci src/subcontractor/dashboard_static
-uv export --locked --no-dev --format requirements-txt -o /tmp/subagents-runtime.txt
+uv export --locked --no-dev --no-emit-project --format requirements-txt -o /tmp/subagents-runtime.txt
 uv run pip-audit -r /tmp/subagents-runtime.txt --disable-pip --progress-spinner off
 ```
 
@@ -700,7 +700,10 @@ are closed, so a stop takes a few seconds.
    use the service to hold off.
 3. Stop the service, back up the run-state database
    (`OPENCODE_SUBAGENTS_STATE_PATH`), update the checkout and its environment,
-   and start it again.
+   and start it again. Coming from 0.12 or older, also change its start command:
+   `python server.py` is now `subcontractor serve`, with the same `--transport`,
+   `--host`, `--port` and environment settings, but HTTP unless you ask for
+   `--transport stdio`.
 4. Check that `doctor` reports `api_ok`, and run a small agent task.
 5. Reconnect long-lived MCP clients (ChatGPT connectors, Claude Code
    sessions) when an upgrade adds or changes tools: they cache the tool list.

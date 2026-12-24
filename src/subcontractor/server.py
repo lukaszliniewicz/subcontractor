@@ -606,8 +606,18 @@ async def _default_model_problem() -> str | None:
         free = sorted(await controller.free_models())
     except (httpx.HTTPError, OSError, RuntimeError, ValueError):
         return None
-    if is_codex_model(default) or default.partition("#")[0] in offered:
+    if default.partition("#")[0] in offered:
         return ""
+    if is_codex_model(default):
+        choose = "choose another default with configure_models(default_model=...)."
+        if not controller.codex_enabled:
+            return (
+                f"The default model, {default}, runs in Codex, which is off. Turn it "
+                f"on with configure_service(codex=true), or {choose}"
+            )
+        if not any(is_codex_model(model) for model in offered):
+            return None  # Codex's own list could not be read.
+        return f"Codex does not offer the default model, {default}; {choose}"
     return (
         f"No connected provider offers the default model, {default}. Sign in to its "
         "provider with 'opencode auth login', or choose another default with "

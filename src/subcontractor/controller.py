@@ -60,6 +60,7 @@ from subcontractor.observability import (
 )
 from subcontractor.opencode_binary import INSTALL_HINT, last_words
 from subcontractor.quota import (
+    FREE_PROVIDER,
     QuotaUnavailableError,
     QuotaWindow,
     read_codex_quota,
@@ -434,7 +435,8 @@ def _free_models(records: list[dict[str, Any]]) -> frozenset[str]:
     """Models priced at zero by a provider that prices others above it.
 
     A provider whose prices are all zero reports none (a self-hosted or
-    subscription-billed one), so its zeros do not mean free.
+    subscription-billed one), so its zeros do not mean free. OpenCode's own
+    provider is the exception: without an account it lists its free models only.
     """
     prices: dict[str, float] = {}
     for info in records:
@@ -443,6 +445,7 @@ def _free_models(records: list[dict[str, Any]]) -> frozenset[str]:
         if all(_finite_number(amount) for amount in amounts):
             prices[str(info["_model"])] = sum(cast("list[float]", amounts))
     charging = {model.partition("/")[0] for model, price in prices.items() if price > 0}
+    charging.add(FREE_PROVIDER)
     return frozenset(
         model
         for model, price in prices.items()
@@ -605,8 +608,9 @@ def _turn_failure(
 ) -> str | None:
     """Describe the provider error recorded on the latest failed turn.
 
-    ``free_models`` are named as a way on when the model cannot be used. The raw provider ``response`` body is deliberately not copied: it can
-    carry account URLs and identifiers.
+    ``free_models`` are named as a way on when the model cannot be used. The
+    raw provider ``response`` body is deliberately not copied: it can carry
+    account URLs and identifiers.
     """
     failure = _latest_turn_error(messages)
     if failure is None:
