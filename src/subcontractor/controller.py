@@ -229,12 +229,17 @@ _CHILD_OUTPUT_TOOLS = 15
 _CHILD_PERMISSION_CONCURRENCY = 8
 _CHILD_PERMISSION_TTL_S = 1.5
 # A freshly started OpenCode instance serves /api/model at once but fills it
-# provider by provider: empty, then some providers, then all, over about two
+# provider by provider: empty, then some providers, then all, over two to four
 # seconds. Re-read until every provider on the curated list is present.
 _CATALOGUE_SETTLE_POLL_S = 0.25
-# OpenCode answers before it has loaded its models and MCP servers. For this
-# long after its start, something missing from its lists is asked for again.
-_BACKEND_SETTLE_S = 8.0
+# OpenCode loads its models and MCP servers only when it is first asked for them,
+# and answers before it has them all. For this long after its first answer,
+# something missing from such a list is asked for again.
+_MODELS_PATH = "/api/model"
+_MCP_PATH = "/api/mcp"
+_LIST_SETTLE_S = {_MODELS_PATH: 15.0, _MCP_PATH: 8.0}
+# Models that have come in are all there are once none was added for this long.
+_CATALOGUE_STEADY_S = 4.0
 _MAX_FREE_MODELS_NAMED = 3
 # How much of OpenCode's output explains a start that failed.
 _STARTUP_OUTPUT_LINES = 5
@@ -1624,6 +1629,34 @@ class RunState:
         return {self.session_id, *self.child_sessions}
 
 
+def _model_records(
+    listed: Iterable[object],
+) -> tuple[list[dict[str, Any]], dict[str, frozenset[str]]]:
+    """Read a model list into records and a catalogue of the enabled ones."""
+    records: list[dict[str, Any]] = []
+    catalogue: dict[str, frozenset[str]] = {}
+    for item in listed:
+        info = _as_dict(item)
+        provider = info.get("providerID")
+        identifier = info.get("id")
+        if not isinstance(provider, str) or not isinstance(identifier, str):
+            continue
+        candidate = f"{provider}/{identifier}"
+        try:
+            validate_model(candidate)
+        except ValueError:
+            continue
+        variants = frozenset(
+            variant_id
+            for variant in _as_list(info.get("variants"))
+            if isinstance(variant_id := _as_dict(variant).get("id"), str)
+        )
+        if info.get("enabled") is not False:
+            catalogue[candidate] = variants
+        records.append({**info, "_model": candidate, "_variants": variants})
+    return records, catalogue
+
+
 class OpenCodeController:
     """Own a shared ``opencode serve`` process and durable v2 session runs."""
 
@@ -1683,6 +1716,8 @@ class OpenCodeController:
         self.compaction_mismatch: str | None = None
         # When the running backend started; earlier compactions predate it.
         self._backend_started_at = 0.0
+        # Until when each list may be incomplete; infinite before an answer.
+        self._loading_until: dict[str, float] = {}
         self._backend_config_note: str | None = None
         self._settings_lock = asyncio.Lock()
         self._store = RunStore(state_path) if state_path else None
@@ -2876,6 +2911,7 @@ class OpenCodeController:
                 raise RuntimeError(message) from exc
             process = self._process
             self._backend_started_at = time.time()
+            self._loading_until = dict.fromkeys(_LIST_SETTLE_S, math.inf)
             self._backend_compaction_model = compaction
             self._backend_config_note = compaction_note
             if not applied:
@@ -6535,8 +6571,14 @@ class OpenCodeController:
         async with self._catalogue_lock:
             return await self._settle_model_records()
 
-    async def _settle_model_records(self) -> list[dict[str, Any]]:
-        """Re-read until curated providers load; wait at most once per gap."""
+    async def _settle_model_records(
+        self, wanted: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Re-read until curated providers load; wait at most once per gap.
+
+        While OpenCode may still be loading, also wait for the ``wanted`` model,
+        unless models have come in and no more are added.
+        """
         # A gap that already outlasted the deadline is likely a disconnected
         # provider: read once instead of waiting again until the brief TTL ends.
         recent_gap = (
@@ -6545,17 +6587,39 @@ class OpenCodeController:
         )
         settle_s = 0.0 if recent_gap else self.catalogue_settle_s
         deadline = time.monotonic() + settle_s
+        expected = {model.partition("/")[0] for model in self.model_policy.allowed} - {
+            CODEX_PROVIDER
+        }
+        known: set[str] = set()
+        grew_at = 0.0
         while True:
-            records, catalogue = await self._read_model_records()
+            records, catalogue = _model_records(await self._read_list(_MODELS_PATH))
+            now = time.monotonic()
+            if known != set(catalogue):
+                known, grew_at = set(catalogue), now
             loaded = {model.partition("/")[0] for model in catalogue}
-            # Waiting for OpenCode does not bring Codex's.
-            expected = {
-                model.partition("/")[0] for model in self.model_policy.allowed
-            } - {CODEX_PROVIDER}
             missing = tuple(sorted(expected - loaded))
-            if not missing or time.monotonic() >= deadline:
+            late = (
+                wanted is not None
+                and wanted not in catalogue
+                and self._may_be_loading(_MODELS_PATH)
+                and not (known and now - grew_at >= _CATALOGUE_STEADY_S)
+            )
+            if not late and (not missing or now >= deadline):
                 break
             await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
+        # Only now: a slow Codex would use up the time meant for OpenCode.
+        if self.codex_enabled:
+            try:
+                more, offered = _model_records(await self._codex.models())
+            except (httpx.HTTPError, CodexError) as exc:
+                logging.getLogger(__name__).warning(
+                    "Codex's models are unavailable: %s", exc
+                )
+            else:
+                records += more
+                catalogue |= offered
+                loaded |= {model.partition("/")[0] for model in offered}
         self._catalogue = catalogue
         # A provider still loading keeps what was known about it.
         self._free_models = _free_models(records) | {
@@ -6570,42 +6634,6 @@ class OpenCodeController:
         )
         self.catalogue_missing_providers = missing
         return records
-
-    async def _read_model_records(
-        self,
-    ) -> tuple[list[dict[str, Any]], dict[str, frozenset[str]]]:
-        """Read /api/model once into records and an enabled-model catalogue."""
-        response = await self._request("GET", "/api/model")
-        listed = _as_list(_as_dict(response.json()).get("data"))
-        if self.codex_enabled:
-            try:
-                listed = [*listed, *await self._codex.models()]
-            except (httpx.HTTPError, CodexError) as exc:
-                logging.getLogger(__name__).warning(
-                    "Codex's models are unavailable: %s", exc
-                )
-        records: list[dict[str, Any]] = []
-        catalogue: dict[str, frozenset[str]] = {}
-        for item in listed:
-            info = _as_dict(item)
-            provider = info.get("providerID")
-            identifier = info.get("id")
-            if not isinstance(provider, str) or not isinstance(identifier, str):
-                continue
-            candidate = f"{provider}/{identifier}"
-            try:
-                validate_model(candidate)
-            except ValueError:
-                continue
-            variants = frozenset(
-                variant_id
-                for variant in _as_list(info.get("variants"))
-                if isinstance(variant_id := _as_dict(variant).get("id"), str)
-            )
-            if info.get("enabled") is not False:
-                catalogue[candidate] = variants
-            records.append({**info, "_model": candidate, "_variants": variants})
-        return records, catalogue
 
     async def model_catalogue(self) -> dict[str, frozenset[str]]:
         """Enabled provider/model IDs and their variants, cached briefly."""
@@ -6666,26 +6694,32 @@ class OpenCodeController:
         catalogue = None
         if self.model_policy.needs_catalogue(candidate):
             try:
-                catalogue = await self._catalogue_with(candidate)
+                catalogue = await self.catalogue_with(candidate)
             except (httpx.HTTPError, RuntimeError, OSError, ValueError) as exc:
                 logging.getLogger(__name__).warning(
                     "model catalogue unavailable: %s", exc
                 )
         return self.model_policy.select(candidate, catalogue=catalogue)
 
-    def _backend_settling(self) -> bool:
-        """Whether OpenCode started so recently that its lists may be incomplete."""
-        return time.time() < self._backend_started_at + _BACKEND_SETTLE_S
+    async def _read_list(self, path: str) -> list[Any]:
+        """Read one of the lists that OpenCode loads when first asked."""
+        response = await self._request("GET", path)
+        if self._loading_until.get(path) == math.inf:
+            self._loading_until[path] = time.monotonic() + _LIST_SETTLE_S[path]
+        return _as_list(_as_dict(response.json()).get("data"))
 
-    async def _catalogue_with(self, model: str) -> dict[str, frozenset[str]]:
-        """OpenCode's models; just after its start, wait for ``model`` to appear."""
+    def _may_be_loading(self, path: str) -> bool:
+        """Whether OpenCode's list at ``path`` may still be incomplete."""
+        return time.monotonic() < self._loading_until.get(path, 0.0)
+
+    async def catalogue_with(self, model: str) -> dict[str, frozenset[str]]:
+        """OpenCode's models; while it loads them, wait for ``model`` to appear."""
         base = model.partition("#")[0]
-        while True:
-            catalogue = await self.model_catalogue()
-            if base in catalogue or not self._backend_settling():
-                return catalogue
-            await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
-            self._catalogue_expires_at = 0.0
+        if not is_codex_model(base) and self._may_be_loading(_MODELS_PATH):
+            async with self._catalogue_lock:
+                if self._catalogue is None or base not in self._catalogue:
+                    await self._settle_model_records(base)
+        return await self.model_catalogue()
 
     async def set_default_model(self, value: object) -> dict[str, Any]:
         """Make ``value`` the model of new runs that name none."""
@@ -6859,21 +6893,19 @@ class OpenCodeController:
     async def mcp_servers(self, wanted: Iterable[str] = ()) -> dict[str, str]:
         """Names of the MCP servers OpenCode is configured with, and their state.
 
-        Just after OpenCode's start, wait for the ``wanted`` ones to connect.
+        While OpenCode starts them, wait for the ``wanted`` ones to connect.
         """
         while True:
             servers = await self._read_mcp_servers()
-            if (
-                all(servers.get(name) == "connected" for name in wanted)
-                or not self._backend_settling()
-            ):
+            if all(
+                servers.get(name) == "connected" for name in wanted
+            ) or not self._may_be_loading(_MCP_PATH):
                 return servers
             await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
 
     async def _read_mcp_servers(self) -> dict[str, str]:
-        response = await self._request("GET", "/api/mcp")
         servers: dict[str, str] = {}
-        for item in _as_list(_as_dict(response.json()).get("data")):
+        for item in await self._read_list(_MCP_PATH):
             server = _as_dict(item)
             name = server.get("name")
             state = _as_dict(server.get("status")).get("status")

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from subcontractor.controller import OpenCodeController, RunState
@@ -119,6 +120,25 @@ async def test_doctor_reports_retained_failure_separately_from_api_health(
     assert "path" not in failure
     probe.assert_awaited_once()
     jobs_api.assert_awaited_once()
+
+    # The question is what new runs will use, also if that changes meanwhile.
+    first, second = "provider/first", "provider/second"
+
+    async def changes(_model: str) -> dict[str, frozenset[str]]:
+        controller.model_policy.default = second
+        return {first: frozenset()}
+
+    controller.model_policy.default = first
+    monkeypatch.setattr(controller, "catalogue_with", changes)
+    result = json.loads(await service.doctor())
+    assert (result["model"], result["model_available"]) == (second, False)
+    # A list that did not arrive is no reason to say that all is well.
+    silent = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    monkeypatch.setattr(controller, "catalogue_with", silent)
+    result = json.loads(await service.doctor())
+    assert result["model_available"] is None
+    assert "could not be checked" in result["problems"][0]
+    monkeypatch.setattr(controller, "catalogue_with", offered)
 
     # Whether Codex can be used is another question than whether it is named.
     controller.model_policy.default = "codex/some-model"

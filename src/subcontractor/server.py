@@ -611,7 +611,11 @@ async def _default_model_problem() -> str | None:
     """
     default = controller.model_policy.default
     try:
-        offered = await controller.model_catalogue()
+        # Setup would replace a model that is only late with a free one.
+        offered = await controller.catalogue_with(default)
+        while default != controller.model_policy.default:  # Changed meanwhile.
+            default = controller.model_policy.default
+            offered = await controller.catalogue_with(default)
         free = sorted(await controller.free_models())
     except (httpx.HTTPError, OSError, RuntimeError, ValueError):
         return None
@@ -683,6 +687,11 @@ async def doctor() -> str:
     model_problem = await _default_model_problem() if api_ok else None
     if model_problem:
         problems.append(model_problem)
+    elif api_ok and model_problem is None:
+        problems.append(
+            f"The default model, {controller.model_policy.default}, could not be "
+            "checked, because the list of models did not arrive. Try again in a minute."
+        )
 
     recent_failures = [
         {
