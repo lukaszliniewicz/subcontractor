@@ -103,11 +103,11 @@ class ModelPolicy:
         if saved is not None:
             self._restore(saved)
             self.warning = self._legacy_note
-        if self.ceiling is not None and not set(self.allowed).issubset(self.ceiling):
+        if self.ceiling is not None and not all(map(self._under_ceiling, self.allowed)):
             # An operator tightening the immutable ceiling should not brick
             # the MCP on restart. Keep the DB intact, but only activate models
             # inside that ceiling until explicitly reconfigured.
-            filtered = tuple(item for item in self.allowed if item in self.ceiling)
+            filtered = tuple(filter(self._under_ceiling, self.allowed))
             self.allowed = filtered or self.ceiling
             if self.default not in self.allowed:
                 self.default = (
@@ -144,9 +144,15 @@ class ModelPolicy:
         if default in fallbacks or not set(fallbacks).issubset(allowed):
             message = "fallback_models must be allowed and exclude the default model"
             raise ValueError(message)
-        if self.ceiling is not None and not set(allowed).issubset(self.ceiling):
+        if not all(map(self._under_ceiling, allowed)):
             message = "model is outside the host-configured model ceiling"
             raise ValueError(message)
+
+    def _under_ceiling(self, model: str) -> bool:
+        """Whether the host allows ``model``, itself or through its base model."""
+        return self.ceiling is None or not {model, model.partition("#")[0]}.isdisjoint(
+            self.ceiling
+        )
 
     def _restore(self, data: dict[str, Any]) -> None:
         from typing import cast  # noqa: PLC0415 - JSON data has dynamic shape
@@ -222,10 +228,7 @@ class ModelPolicy:
         """
         if model in self.allowed or self._allowlisted_variant(model):
             return True
-        if self.model_access != "catalogue":
-            return False
-        base = model.partition("#")[0]
-        return self.ceiling is None or bool({model, base} & set(self.ceiling))
+        return self.model_access == "catalogue" and self._under_ceiling(model)
 
     def permits(self, model: str, catalogue: ModelCatalogue | None = None) -> bool:
         """Whether ``model`` may be launched under the current policy."""
@@ -238,7 +241,7 @@ class ModelPolicy:
         base, _, variant = model.partition("#")
         # A ceiling or allowlist entry for a base model approves the variants
         # OpenCode advertises for it.
-        if self.ceiling is not None and not {model, base} & set(self.ceiling):
+        if not self._under_ceiling(model):
             return False
         variants = catalogue.get(base)
         return variants is not None and (not variant or variant in variants)
@@ -259,10 +262,7 @@ class ModelPolicy:
                     f"model {selected!r} is not in allowed_models and OpenCode's "
                     "model catalogue is unavailable to verify it"
                 )
-            elif self.ceiling is not None and not {
-                selected,
-                selected.partition("#")[0],
-            } & set(self.ceiling):
+            elif not self._under_ceiling(selected):
                 message = f"model {selected!r} is outside the host model ceiling"
             else:
                 message = (

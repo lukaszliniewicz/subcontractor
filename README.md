@@ -570,7 +570,8 @@ as the MCP tools:
 run-state database and outlast restarts:
 
 - **Default model**, with its reasoning effort, for new runs that name none
-  (`configure_models`). Fallbacks stay as they are.
+  (`configure_models`). It joins the list of allowed models if it is not on it
+  yet. Fallbacks stay as they are, except that the default cannot be one too.
 - **Runs at once** (`configure_service`), replacing the configured limit.
   Lowering it stops no run; new launches are refused until enough finish.
 
@@ -644,10 +645,11 @@ Opening the link signs the browser in with a random HttpOnly session cookie
 and immediately replaces the link with a fresh one, so a link that leaks into
 shell history, process listings or browser history is already spent. The
 browser stays signed in for 30 days, also across restarts:
-`dashboard-sessions.json`, beside the run-state database, holds digests of the
-session cookies, from which no cookie can be made. To sign every browser out,
-delete that file and restart the service. The link file is deleted when the
-service stops or cannot bind its port.
+`runs.sqlite3.sign-ins.json`, beside the run-state database and named after it,
+holds digests of the session cookies, from which no cookie can be made. To sign
+every browser out, stop the service, delete that file and start the service
+again. With the `stdio` transport, sign-ins end with the server. The link file
+is deleted when the service stops or cannot bind its port.
 
 Protections, since any web page in your browser can send requests to
 localhost:

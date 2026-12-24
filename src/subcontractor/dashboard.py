@@ -77,7 +77,6 @@ STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
 DASHBOARD_HOST = "subagents.localhost"
 LOGIN_URL_FILENAME = "dashboard.url"
 COOKIE_NAME = "subagents_dashboard"
-SESSIONS_FILENAME = "dashboard-sessions.json"
 SESSION_MAX_AGE_S = 30 * 86_400
 MAX_SESSIONS = 32
 REFRESH_INTERVAL_S = 10.0
@@ -159,7 +158,7 @@ class LoginKeeper:
             return
         try:
             saved: object = json.loads(self.sessions_path.read_text("ascii"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return
         if not isinstance(saved, dict):
             return
@@ -179,6 +178,9 @@ class LoginKeeper:
             _LOG.exception(
                 "Could not save the dashboard session; it ends when the service stops"
             )
+            # An older file could bring back a browser that has lost its place.
+            with contextlib.suppress(OSError):
+                self.sessions_path.unlink()
 
     def issue_link(self) -> str:
         """Write a fresh single-use login link and return it."""
@@ -551,15 +553,18 @@ class DashboardRoutes:
         if not self.authorised(request):
             return _unauthorised()
         return StreamingResponse(
-            self.state_events(),
+            self.state_events(request.cookies.get(self.cookie_name, "")),
             media_type="text/event-stream",
             headers={"x-accel-buffering": "no"},
         )
 
-    async def state_events(self) -> AsyncIterator[str]:
-        """Yield full snapshots on change and on a fixed refresh interval."""
+    async def state_events(self, session: str) -> AsyncIterator[str]:
+        """Yield full snapshots on change and on a fixed refresh interval.
+
+        Ends with ``session``; the page then finds that it is signed out.
+        """
         yield "retry: 3000\n\n"
-        while True:
+        while self.keeper.valid(session):
             observation = self.controller.observe()
             generation = observation["service"]["state_generation"]
             payload = json.dumps(
@@ -833,20 +838,22 @@ async def _serve(server: uvicorn.Server, sockets: list[socket.socket]) -> None:
             sock.close()
 
 
-async def start_dashboard(
+async def start_dashboard(  # noqa: PLR0913 - what one deployment is made of
     operations: RunOperations,
     *,
     port: int,
     state_dir: Path,
     version: str,
     mcp_url: str | None = None,
+    sessions_path: Path | None = None,
 ) -> RunningDashboard:
     """Bind loopback ``port`` (0 picks a free port) and serve the dashboard.
 
     The socket is bound here rather than by uvicorn so that a busy port is an
     ordinary ``OSError`` for the caller instead of uvicorn's process exit. A
     previous run's login link is removed first: it can only point at a port
-    that someone else may now hold.
+    that someone else may now hold. Sign-ins outlast the service only with a
+    ``sessions_path``.
     """
     login_url_path = state_dir / LOGIN_URL_FILENAME
     with contextlib.suppress(FileNotFoundError):
@@ -854,7 +861,7 @@ async def start_dashboard(
     sockets = _bind_loopback(port)
     bound_port = int(sockets[0].getsockname()[1])
     url = f"http://{DASHBOARD_HOST}:{bound_port}/"
-    keeper = LoginKeeper(login_url_path, url, state_dir / SESSIONS_FILENAME)
+    keeper = LoginKeeper(login_url_path, url, sessions_path)
     keeper.load_sessions()
     meta: dict[str, Any] = {
         "version": version,

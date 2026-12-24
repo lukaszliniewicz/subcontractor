@@ -397,6 +397,7 @@ function showSignedOut() {
 
 function onSnapshot(snapshot) {
   state.snapshot = snapshot;
+  document.body.classList.toggle("no-runs", !snapshot.runs.length);
   renderService();
   renderUsage();
   renderRuns();
@@ -927,13 +928,28 @@ function applyDetail(runId, body, incremental) {
   renderDetail();
 }
 
+// The service counts characters. JavaScript counts an emoji as two units, so
+// its positions have to be converted.
+function charCount(text) {
+  return text.length - (text.match(/[\ud800-\udbff][\udc00-\udfff]/g)?.length ?? 0);
+}
+
+function unitsOf(text, chars) {
+  if (!/[\ud800-\udbff]/.test(text)) return chars;
+  let units = 0;
+  for (let count = 0; count < chars && units < text.length; count += 1) {
+    units += text.codePointAt(units) > 0xffff ? 2 : 1;
+  }
+  return units;
+}
+
 function mergeOutput(output, tail, offset, total) {
-  const end = output.start + output.text.length;
+  const end = output.start + charCount(output.text);
   if (!output.text || offset < output.start || offset > end) {
     output.start = offset;
     output.text = tail;
   } else {
-    output.text = output.text.slice(0, offset - output.start) + tail;
+    output.text = output.text.slice(0, unitsOf(output.text, offset - output.start)) + tail;
   }
   output.total = total;
 }
@@ -1920,14 +1936,17 @@ function renderTimeline() {
 // The final reply of a run that has stopped, or all that it wrote.
 function shownOutput() {
   const { output, replyOffset, whole, run } = state.detail;
-  const from = replyOffset === null ? -1 : replyOffset - output.start;
+  const from = replyOffset === null ? -1 : unitsOf(output.text, replyOffset - output.start);
   const hasReply = !LIVE.has(run.phase) && from > 0 && from < output.text.length;
   return { hasReply, text: hasReply && !whole ? output.text.slice(from) : output.text };
 }
 
 function outputTitle(phase, hasReply) {
   if (LIVE.has(phase)) return "Written so far";
-  if (phase === "completed") return hasReply && state.detail.whole ? "Everything it wrote" : "Result";
+  if (hasReply && state.detail.whole) return "Everything it wrote";
+  // The last turn wrote nothing, so this is from the one before.
+  if (state.detail.run.flags?.includes("empty_reply")) return "Earlier reply";
+  if (phase === "completed") return "Result";
   return "Last thing it wrote";
 }
 
@@ -1946,8 +1965,9 @@ function renderOutput() {
   view.whole.hidden = !hasReply;
   view.whole.textContent = whole ? "Show the final reply only" : "Show everything it wrote";
   view.copyOutput.hidden = !text;
-  const partial = output.text.length < output.total && (whole || !hasReply);
-  view.outputNote.textContent = partial ? `the last ${numberFormat.format(output.text.length)} characters` : "";
+  const loaded = charCount(output.text);
+  const partial = loaded < output.total && (whole || !hasReply);
+  view.outputNote.textContent = partial ? `the last ${numberFormat.format(loaded)} characters` : "";
   view.earlier.hidden = !partial || output.start <= 0 || state.detail.earlierGone;
   view.earlier.disabled = state.detail.earlierBusy;
   // Left alone while unchanged, so that a selection in it survives.
@@ -1977,8 +1997,7 @@ async function loadEarlier() {
     if (page.offset >= output.start) {
       detail.earlierGone = true;
     } else {
-      const keep = Math.min(page.output_text.length, output.start - page.offset);
-      output.text = page.output_text.slice(0, keep) + output.text;
+      output.text = page.output_text.slice(0, unitsOf(page.output_text, output.start - page.offset)) + output.text;
       output.start = page.offset;
       if (page.earlier_output_expired) detail.earlierGone = true;
     }
@@ -2637,8 +2656,10 @@ const settings = {
   facts: document.getElementById("service-facts"),
   status: document.getElementById("settings-status"),
   save: document.getElementById("settings-save"),
-  // The model picked in the list, without its effort; null while unchanged.
+  // The model picked in the list, without its effort, and the effort picked
+  // for it; null while untouched, so that saving leaves them alone.
   picked: null,
+  pickedEffort: null,
 };
 
 async function loadModels() {
@@ -2692,6 +2713,7 @@ function renderModels() {
         checked: model.model === chosen,
         onchange: () => {
           settings.picked = model.model;
+          settings.pickedEffort = null;
           renderEffort();
         },
       }),
@@ -2713,18 +2735,24 @@ function renderModels() {
   renderEffort();
 }
 
-function renderEffort() {
+// The model and effort that saving would make the default.
+function chosenModel() {
   const [base, effort = ""] = currentDefault().split("#");
-  const chosen = settings.picked ?? base;
-  const variants = state.models.find((model) => model.model === chosen)?.variants ?? [];
+  const model = settings.picked ?? base;
+  return [model, settings.pickedEffort ?? (model === base ? effort : "")];
+}
+
+function renderEffort() {
+  const [model, effort] = chosenModel();
+  const variants = [...(state.models.find((item) => item.model === model)?.variants ?? [])];
+  // One that is set stays on offer, also when the list does not have it.
+  if (effort && !variants.includes(effort)) variants.push(effort);
   settings.effortField.hidden = !variants.length;
-  if (settings.effort.dataset.model === chosen) return;
-  settings.effort.dataset.model = chosen;
   settings.effort.replaceChildren(
     h("option", { value: "", text: "the model's own" }),
     ...variants.map((name) => h("option", { value: name, text: name })),
   );
-  settings.effort.value = chosen === base ? effort : "";
+  settings.effort.value = effort;
 }
 
 function renderServiceFacts() {
@@ -2753,8 +2781,8 @@ async function openSettings() {
   if (!capacity) return;
   const ceiling = capacity.limit_ceiling ?? 500;
   settings.picked = null;
+  settings.pickedEffort = null;
   settings.filter.value = "";
-  delete settings.effort.dataset.model;
   renderDefault();
   settings.limit.value = String(capacity.max);
   settings.limit.max = String(ceiling);
@@ -2784,18 +2812,19 @@ async function saveSettings(event) {
     settings.limit.focus();
     return;
   }
-  const base = settings.picked ?? currentDefault().split("#")[0];
-  const effort = settings.effortField.hidden ? "" : settings.effort.value;
-  // Without a list there is nothing to tell a changed effort by.
-  const model = state.models.length ? base + (effort ? `#${effort}` : "") : currentDefault();
+  const model = chosenModel().filter(Boolean).join("#");
+  let done = "";
   settings.save.disabled = true;
   settings.status.textContent = "";
   try {
-    if (model !== currentDefault()) await postTo("/api/service/model", { default_model: model });
+    if (model !== currentDefault()) {
+      await postTo("/api/service/model", { default_model: model });
+      done = "The default model is saved, but not the number of runs. ";
+    }
     if (limit !== capacity.max) await postTo("/api/service/limit", { max_concurrent_runs: limit });
     settings.dialog.close();
   } catch (error) {
-    settings.status.textContent = error instanceof Error ? error.message : String(error);
+    settings.status.textContent = done + (error instanceof Error ? error.message : String(error));
   } finally {
     settings.save.disabled = false;
   }
@@ -2803,6 +2832,9 @@ async function saveSettings(event) {
 
 settings.form.addEventListener("submit", saveSettings);
 settings.filter.addEventListener("input", renderModels);
+settings.effort.addEventListener("change", () => {
+  settings.pickedEffort = settings.effort.value;
+});
 settings.filter.addEventListener("keydown", (event) => {
   // Enter looks for a model; it must not save the form.
   if (event.key === "Enter") event.preventDefault();
