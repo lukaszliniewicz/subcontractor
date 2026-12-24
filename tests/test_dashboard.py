@@ -368,15 +368,42 @@ def test_max_sessions_evicts_the_oldest(
     assert [keeper.valid(session) for session in sessions[1:]] == [True, True, True]
 
 
-def test_revoke_signs_out_and_removes_the_link(tmp_path: Path) -> None:
-    """Revoking kills sessions, deletes the file and burns the live nonce."""
-    keeper = _keeper(tmp_path)
+def test_sessions_outlive_the_service_but_links_do_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upgrade must not sign the operator out; a link names a port now free."""
+    saved = tmp_path / "sessions.json"
+
+    def started() -> LoginKeeper:
+        keeper = _keeper(tmp_path)
+        keeper.sessions_path = saved
+        keeper.load_sessions()
+        return keeper
+
+    keeper = started()
     session = _sign_in(keeper)
     outstanding = _nonce(keeper.issue_link())
-    keeper.revoke()
-    assert keeper.valid(session) is False
+    keeper.close()
     assert _exists(keeper.login_url_path) is False
     assert keeper.redeem(outstanding) is None
+    # Private, and of no use to someone who reads it.
+    assert saved.stat().st_mode & 0o077 == 0
+    assert session not in saved.read_text()
+
+    assert started().valid(session)
+    monkeypatch.setattr(dashboard, "SESSION_MAX_AGE_S", 60)
+    assert started().valid(session) is False, "no session may last longer than allowed"
+
+
+@pytest.mark.parametrize("damage", ["", "[]", "{", '{"a": "soon"}', '{"a": true}'])
+def test_damaged_session_files_are_ignored(tmp_path: Path, damage: str) -> None:
+    """Signing in again is the worst that can happen."""
+    keeper = _keeper(tmp_path)
+    keeper.sessions_path = tmp_path / "sessions.json"
+    keeper.sessions_path.write_text(damage)
+    keeper.load_sessions()
+    assert keeper.valid("a") is False
+    assert keeper.valid(_sign_in(keeper))
 
 
 def test_redeem_returns_a_session_when_rotation_fails(
@@ -390,7 +417,7 @@ def test_redeem_returns_a_session_when_rotation_fails(
         msg = "disk is full"
         raise OSError(msg)
 
-    monkeypatch.setattr(dashboard, "write_login_url", failing)
+    monkeypatch.setattr(dashboard, "write_private", failing)
     with caplog.at_level(logging.ERROR):
         session = keeper.redeem(nonce)
     assert session is not None
@@ -644,7 +671,7 @@ async def test_login_exchanges_the_nonce_for_a_cookie(tmp_path: Path) -> None:
     assert "httponly" in lowered
     assert "samesite=lax" in lowered
     assert "path=/" in lowered
-    assert "max-age=604800" in lowered
+    assert "max-age=2592000" in lowered
     assert home.status_code == 200
     assert home.headers["content-type"].startswith("text/html")
     assert reused.status_code == 403

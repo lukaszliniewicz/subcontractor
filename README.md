@@ -529,14 +529,15 @@ Deletion cannot be undone.
 
 ## Operator dashboard
 
-An optional web dashboard shows the service and every run as it happens:
-OpenCode backend and monitor status, capacity, the model policy, runs grouped
-into *Needs attention*, *Running* and *Finished*, and for each run its pending
-questions and permission requests, activity timeline, output and the
-subagents it started, as a tree with each one's agent, task, state, model,
-duration and tokens. Viewing reads the controller's memory only and never
-contacts OpenCode, except when you open a subagent: its latest report and
-recent tool calls are then read from OpenCode on demand.
+A web dashboard shows every run as it happens, grouped into *Needs attention*,
+*Running* and *Finished*. A run is listed under its title (`run_agent`'s `title`,
+or else the first line of the task). Open one to see its task, its questions and
+permission requests, its result, the subagents it started and its activity.
+Once a run has finished, *Result* is its final reply; *Show everything it wrote*
+adds what came before. Replies are drawn from their Markdown; links stay text.
+Viewing reads the controller's memory only and never contacts OpenCode, except
+when you open a subagent (its latest report and recent tool calls) or need the
+list of models.
 
 It can also act on a run, through the same code paths and profile-use fencing
 as the MCP tools:
@@ -564,9 +565,13 @@ as the MCP tools:
   (`set_agent_subagents`). A list of names set through the MCP tool is shown
   but not edited here.
 - **Delete** a stopped run, with a second click to confirm (`delete_agent`).
-- **Run limit**: click the limit in the *Capacity* gauge to change how many
-  runs may be active at once (`configure_service`). The new limit is saved in
-  the run-state database and outlasts restarts, replacing the configured one.
+
+*Settings* changes two things for the whole service. Both are saved in the
+run-state database and outlast restarts:
+
+- **Default model**, with its reasoning effort, for new runs that name none
+  (`configure_models`). Fallbacks stay as they are.
+- **Runs at once** (`configure_service`), replacing the configured limit.
   Lowering it stops no run; new launches are refused until enough finish.
 
 If OpenCode runs the `question` tool but reports no form for it (an older
@@ -584,12 +589,12 @@ totals as `tokens` (`input`, `output`, `reasoning`, `cache.read`, `cache.write`)
 and `cost`. The controller reads them on each poll it already makes, so there
 are no extra requests, and nothing is read from OpenCode's database.
 
-- **Per run.** The run list shows new tokens (input, output and reasoning)
-  and the cost; the detail adds the cached tokens and the breakdown. A run's total
+- **Per run.** New tokens (input, output and reasoning), cached tokens and
+  the cost are at the foot of a run, under *IDs, settings and use*. A run's total
   covers its whole session tree, children included. It is kept with the run and
   survives a restart.
-- **Per model.** *Tokens by model* above the run list shows, for each model, the
-  tokens a minute now, the busiest minute of the last hour, a bar per minute for
+- **Per model.** The button with the tokens of the last hour opens a table. It
+  shows, for each model, the tokens a minute now, the busiest minute of the last hour, a bar per minute for
   the last hour, and the totals for the last hour and the last 24 hours. A run
   that shares a deployment's quota with others can be seen approaching its
   tokens-per-minute limit here. The change in each session's totals between
@@ -637,9 +642,12 @@ xdg-open "$(cat ~/.local/state/opencode-subagents/dashboard.url)"
 
 Opening the link signs the browser in with a random HttpOnly session cookie
 and immediately replaces the link with a fresh one, so a link that leaks into
-shell history, process listings or browser history is already spent. Sessions
-are held only in memory: restarting the service signs every browser out, and
-the link file is deleted when the service stops or cannot bind its port.
+shell history, process listings or browser history is already spent. The
+browser stays signed in for 30 days, also across restarts:
+`dashboard-sessions.json`, beside the run-state database, holds digests of the
+session cookies, from which no cookie can be made. To sign every browser out,
+delete that file and restart the service. The link file is deleted when the
+service stops or cannot bind its port.
 
 Protections, since any web page in your browser can send requests to
 localhost:

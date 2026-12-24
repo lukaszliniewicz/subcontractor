@@ -3,6 +3,8 @@
 // Every piece of run data is untrusted text, so the DOM is built with
 // textContent and never with HTML strings.
 
+import { replyNodes } from "./reply.js";
+
 const PHASES = {
   running: { label: "Running", tone: "run" },
   needs_permission: { label: "Needs permission", tone: "attn" },
@@ -26,7 +28,9 @@ const FINISHED_PREVIEW = 25;
 const MAX_ACTIVITY = 500;
 const OUTPUT_PAGE = 50000;
 const LONG_TEXT = 220;
-const SLOT_LIMIT = 40;
+const SLOT_LIMIT = 24;
+const MODELS_SHOWN = 80;
+const MODELS_FRESH_MS = 60000;
 const FINISHED_KEY = "subagents.finishedOpen";
 const USAGE_KEY = "subagents.usageOpen";
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -99,7 +103,7 @@ const state = {
   selectedId: null,
   filter: "",
   finishedOpen: readPreference(FINISHED_KEY, true),
-  usageOpen: readPreference(USAGE_KEY, true),
+  usageOpen: readPreference(USAGE_KEY, false),
   showAllFinished: false,
   visibleIds: [],
   detail: null,
@@ -113,13 +117,16 @@ const state = {
   childReports: new Map(),
   openChildren: new Set(),
   notice: null,
+  // Models that runs may use, fetched when a list of them is needed.
+  models: [],
+  modelsAt: 0,
 };
 
 const els = {
   connection: document.getElementById("connection"),
-  deployment: document.getElementById("deployment"),
-  version: document.getElementById("version"),
-  gauges: document.getElementById("gauges"),
+  problem: document.getElementById("service-problem"),
+  capacity: document.getElementById("capacity"),
+  usageToggle: document.getElementById("usage-toggle"),
   usage: document.getElementById("usage"),
   groups: document.getElementById("run-groups"),
   detail: document.getElementById("detail"),
@@ -205,6 +212,11 @@ function sinceNode(timestamp, mode) {
 
 function phaseOf(phase) {
   return PHASES[phase] ?? { label: phase, tone: "idle" };
+}
+
+// Runs saved by an older version have no title.
+function titleOf(run) {
+  return run.title || "Untitled run";
 }
 
 function shortModel(model) {
@@ -312,7 +324,7 @@ function isQuiet(run, at) {
 
 function matchesFilter(run) {
   if (!state.filter) return true;
-  const haystack = [run.run_id, run.session_id, run.agent, run.model ?? "", run.path, run.phase]
+  const haystack = [titleOf(run), run.run_id, run.session_id, run.agent, run.model ?? "", run.path, run.phase]
     .join(" ")
     .toLowerCase();
   return state.filter
@@ -375,7 +387,7 @@ function showSignedOut() {
       { class: "signed-out" },
       h("h2", { text: "This browser is no longer signed in" }),
       h("p", {
-        text: "Reload the page for instructions on opening the login link again.",
+        text: "Reload the page to see how to sign in again.",
       }),
     ),
   );
@@ -385,12 +397,11 @@ function showSignedOut() {
 
 function onSnapshot(snapshot) {
   state.snapshot = snapshot;
-  els.deployment.textContent = snapshot.dashboard?.deployment ?? "";
-  els.version.textContent = snapshot.dashboard?.version ? `v${snapshot.dashboard.version}` : "";
-  renderGauges();
+  renderService();
   renderUsage();
   renderRuns();
-  syncDetail();
+  if (state.selectedId) syncDetail();
+  else renderNoSelection();
 }
 
 // ---------------------------------------------------------------- usage
@@ -436,30 +447,13 @@ function usageCell(sums) {
 function renderUsage() {
   const usage = state.snapshot.usage;
   const models = usage?.models ?? [];
-  els.usage.hidden = models.length === 0;
-  if (!models.length) return;
-  const open = state.usageOpen;
+  const open = state.usageOpen && models.length > 0;
+  els.usageToggle.hidden = models.length === 0;
+  els.usageToggle.setAttribute("aria-expanded", String(open));
+  els.usage.hidden = !open;
   const hour = models.reduce((sum, model) => sum + model.hour.fresh, 0);
-  const busiest = Math.max(...models.map((model) => model.peak_fresh));
-  const toggle = h(
-    "button",
-    {
-      type: "button",
-      class: "usage-toggle",
-      "aria-expanded": String(open),
-      onclick: () => {
-        state.usageOpen = !state.usageOpen;
-        writePreference(USAGE_KEY, state.usageOpen);
-        renderUsage();
-      },
-    },
-    h("span", { text: `${open ? "▾" : "▸"} Tokens by model` }),
-    h("span", {
-      class: "usage-summary",
-      text: `${compact(hour)} in the last hour, busiest minute ${compact(busiest)}`,
-    }),
-  );
-  const nodes = [toggle];
+  els.usageToggle.textContent = `${compact(hour)} tokens in the last hour`;
+  const nodes = [];
   if (open) {
     const rows = models.map((model) =>
       h(
@@ -515,23 +509,14 @@ function renderUsage() {
         h("p", {
           class: "usage-note",
           text:
-            "Counts are new input, output and reasoning tokens; cached tokens are listed apart. Each bar is one minute, scaled to the model's busiest. " +
-            "Cost is OpenCode's estimate from its price table. “Not reported” means the provider gives none (OpenCode Go, free models), not that the use was free." +
+            "New tokens are input, output and reasoning; cached ones are listed apart. Cost is OpenCode's estimate. " +
+            "“Not reported” does not mean free." +
             (usage.complete ? "" : " Saved history could not be read, so totals start at the last restart."),
         }),
       ),
     );
   }
   els.usage.replaceChildren(...nodes);
-}
-
-function gauge(label, ...value) {
-  return h(
-    "div",
-    { class: "gauge" },
-    h("span", { class: "gauge-label", text: label }),
-    h("span", { class: "gauge-value" }, ...value),
-  );
 }
 
 function dot(tone) {
@@ -553,94 +538,43 @@ function slots(capacity) {
   return h("span", { class: "slots", "aria-hidden": "true" }, cells);
 }
 
-function renderGauges() {
+function renderService() {
   const { service } = state.snapshot;
-  const backend = service.opencode;
-  const policy = service.model_policy ?? {};
-  const allowed = policy.allowed_models ?? [];
-  const capacity = service.capacity;
-
-  let monitor = gauge("Monitor", dot("fail"), "off");
-  if (service.closing) monitor = gauge("Monitor", dot("idle"), "stopping");
-  else if (service.monitoring) monitor = gauge("Monitor", dot("done"), "on");
-
-  let retention = gauge("Retention", "off");
-  if (service.retention_days > 0) {
-    const notes = [];
-    if (service.prune_dry_run) notes.push("dry run");
-    if (!service.retention_task_running) notes.push("task stopped");
-    retention = gauge(
-      "Retention",
-      plural(service.retention_days, "day", "days"),
-      notes.length ? h("span", { class: "gauge-note", text: notes.join(", ") }) : null,
-    );
-  }
-
-  els.gauges.replaceChildren(
-    backend.running
-      ? gauge("OpenCode", dot("done"), "running", h("span", { class: "gauge-note", text: `pid ${backend.pid}` }))
-      : gauge("OpenCode", dot("idle"), "not started", h("span", { class: "gauge-note", text: "starts on first use" })),
-    monitor,
-    gauge(
-      "Capacity",
-      slots(capacity),
-      h(
-        "span",
-        {},
-        `${capacity.occupied} of `,
-        h("button", {
-          type: "button",
-          class: "gauge-edit",
-          title: "Change how many runs may be active at once",
-          "aria-label": `Run limit ${capacity.max}; change it`,
-          text: String(capacity.max),
-          onclick: openLimitDialog,
-        }),
-      ),
-      capacity.launching ? h("span", { class: "gauge-note", text: `+${capacity.launching} launching` }) : null,
-    ),
-    h(
-      "div",
-      { class: "gauge", title: allowed.length ? `Allowed: ${allowed.join(", ")}` : null },
-      h("span", { class: "gauge-label", text: "Default model" }),
-      h(
-        "span",
-        { class: "gauge-value" },
-        h("span", { class: "mono", text: shortModel(policy.default_model) }),
-        h("span", { class: "gauge-note", text: `${allowed.length} allowed` }),
-      ),
-    ),
-    retention,
-  );
+  const { occupied, launching, max } = service.capacity;
+  let problem = "";
+  if (service.closing) problem = "The service is stopping";
+  else if (!service.monitoring) problem = "Runs are not being watched: restart the service";
+  els.problem.textContent = problem;
+  els.capacity.title = launching ? `${launching} more starting` : "";
+  els.capacity.replaceChildren(slots(service.capacity), `${occupied} of ${max} runs active`);
 }
 
 // ---------------------------------------------------------------- runs list
 
 function runRow(run, at) {
   const phase = phaseOf(run.phase);
-  const meta = [h("span", { class: "phase", text: phase.label })];
+  const meta = [];
   if (run.phase === "running") {
     if (isQuiet(run, at)) {
       meta.push(h("span", { class: "quiet" }, "quiet for ", sinceNode(lastSeen(run), "for")));
-    } else if (run.last_activity_type) {
-      meta.push(h("span", {}, `${run.last_activity_type} `, sinceNode(run.last_activity_at, "ago")));
     }
   }
-  if (run.pending_permission_count) {
+  // One is what the status already says.
+  if (run.pending_permission_count > 1) {
     meta.push(
       h("span", {
         class: "badge",
         dataset: { tone: "attn" },
-        text: plural(run.pending_permission_count, "permission", "permissions"),
+        text: `${run.pending_permission_count} permissions`,
       }),
     );
   }
-  if (run.pending_input_count) {
+  if (run.pending_input_count > 1) {
     meta.push(
       h("span", {
         class: "badge",
         dataset: { tone: "attn" },
-        text: plural(run.pending_input_count, "input request", "input requests"),
+        text: `${run.pending_input_count} questions`,
       }),
     );
   }
@@ -665,20 +599,9 @@ function runRow(run, at) {
       }),
     );
   }
-  if (run.usage && run.usage.total > 0) {
-    const cost = ["reported", "partial"].includes(run.usage.cost_status) ? ` · ${costText(run.usage)}` : "";
-    meta.push(
-      h("span", {
-        class: "tokens",
-        text: `${compact(run.usage.fresh)} tokens${cost}`,
-        title: tokenBreakdown(run.usage),
-      }),
-    );
-  }
-  if (run.error) meta.push(h("span", { class: "badge", dataset: { tone: "fail" }, text: "error" }));
   if (run.warning) meta.push(h("span", { class: "badge", dataset: { tone: "attn" }, text: "warning" }));
   if (run.child_count) {
-    const working = LIVE.has(run.phase) && run.child_running ? ` · ${run.child_running} working` : "";
+    const working = LIVE.has(run.phase) && run.child_running ? `, ${run.child_running} working` : "";
     meta.push(h("span", { class: "badge", text: `${plural(run.child_count, "subagent", "subagents")}${working}` }));
   }
 
@@ -701,16 +624,22 @@ function runRow(run, at) {
         h(
           "span",
           { class: "run-top" },
-          h("span", { class: "run-agent", text: run.agent }),
-          h("span", { class: "run-model", text: shortModel(run.model), title: run.model ?? null }),
+          h("span", { class: run.title ? "run-title" : "run-title untitled", text: titleOf(run) }),
           h(
             "span",
-            { class: "run-age", title: dateFormat.format(run.created_at * 1000) },
+            { class: "run-age", title: `Started ${dateFormat.format(run.created_at * 1000)}` },
             sinceNode(run.created_at, "for"),
           ),
         ),
-        h("span", { class: "run-path", text: shortPath(run.path), title: run.path }),
-        h("span", { class: "run-meta" }, meta),
+        h(
+          "span",
+          { class: "run-line" },
+          h("span", { class: "phase", text: phase.label }),
+          h("span", { text: run.agent }),
+          h("span", { text: shortModel(run.model), title: run.model ?? null }),
+          h("span", { text: run.path.split("/").pop() || "/", title: run.path }),
+        ),
+        meta.length ? h("span", { class: "run-meta" }, meta) : null,
       ),
     ),
   );
@@ -784,9 +713,7 @@ function renderRuns() {
   }
 
   if (!sections.length) {
-    const text = state.snapshot.runs.length
-      ? "No runs match this filter."
-      : "No runs yet. Runs started with run_agent appear here as they happen.";
+    const text = state.snapshot.runs.length ? "No runs match this filter." : "No runs yet.";
     sections.push(h("p", { class: "empty", text }));
   }
   els.groups.replaceChildren(...sections);
@@ -831,19 +758,66 @@ function applySelection(runId) {
   document.body.classList.toggle("has-selection", Boolean(runId));
   if (state.snapshot) renderRuns();
   if (!runId) {
-    const notice = state.notice;
-    state.notice = null;
-    els.detail.replaceChildren(
-      h("p", {
-        class: "empty",
-        role: notice ? "status" : null,
-        text: notice ?? "Select a run to see its activity, questions, permissions and output.",
-      }),
-    );
+    view.noSelection = null;
+    renderNoSelection();
     return;
   }
   els.detail.replaceChildren(h("p", { class: "empty", text: "Loading…" }));
   loadDetail();
+}
+
+function command(label, text) {
+  return [h("dt", { text: label }), h("dd", {}, h("code", { text }), copyButton(text, `the command for ${label}`))];
+}
+
+// What the right-hand side says while no run is open: for a newcomer, how to
+// get a first one.
+function renderNoSelection() {
+  if (state.selectedId || !state.snapshot) return;
+  const url = state.snapshot.dashboard?.mcp_url;
+  const isNew = !state.snapshot.runs.length && !state.notice;
+  const kind = isNew ? "new" : (state.notice ?? "pick");
+  if (view.noSelection === kind) return;
+  view.noSelection = kind;
+  const notice = state.notice;
+  state.notice = null;
+  if (!isNew) {
+    els.detail.replaceChildren(
+      h("p", {
+        class: "empty",
+        role: notice ? "status" : null,
+        text: notice ?? "Choose a run to read its result, answer its questions or send it a message.",
+      }),
+    );
+    return;
+  }
+  els.detail.replaceChildren(
+    h(
+      "div",
+      { class: "welcome" },
+      h("h2", { text: "Start your first run" }),
+      h("p", { text: "Runs are started by the agent you already work with. They appear here as they happen." }),
+      url
+        ? h(
+            "div",
+            {},
+            h("h3", { text: "1. Connect your agent" }),
+            h(
+              "dl",
+              { class: "commands" },
+              command("Claude Code", `claude mcp add --transport http --scope user subcontractor ${url}`),
+              command("Codex", `codex mcp add subcontractor --url ${url}`),
+              command("Another MCP client", url),
+            ),
+            h("h3", { text: "2. Ask it to hand something over" }),
+          )
+        : null,
+      h("p", {
+        class: "sample",
+        text: "“Use subcontractor to have an agent read this project and explain how it works.”",
+      }),
+    ),
+  );
 }
 
 function syncDetail() {
@@ -921,6 +895,10 @@ function applyDetail(runId, body, incremental) {
       cursor: 0,
       gap: false,
       output: { start: body.output_tail_offset, text: "", total: 0 },
+      replyOffset: null,
+      task: "",
+      // Whether to show all that was written, or the final reply alone.
+      whole: false,
       earlierBusy: false,
       earlierGone: false,
       permissionOrder: new Map(),
@@ -933,6 +911,8 @@ function applyDetail(runId, body, incremental) {
   detail.permissions = body.permissions;
   detail.inputs = body.inputs ?? [];
   detail.children = body.children ?? [];
+  detail.replyOffset = body.reply_offset ?? null;
+  detail.task = body.task ?? "";
   if (body.activity_gap) detail.gap = true;
 
   const seen = new Set(detail.activity.map((entry) => entry.seq));
@@ -963,47 +943,69 @@ function mergeOutput(output, tail, offset, total) {
 const view = {};
 
 function buildDetailSkeleton() {
-  view.head = h("div", { class: "detail-head" });
+  view.title = h("h2", { class: "detail-title" });
+  view.headStatus = h("p", { class: "head-status", role: "status" });
+  view.line = h("p", { class: "detail-line" });
+  view.task = h("details", { class: "task" }, h("summary", { text: "Task" }), h("pre", {}));
   view.permissions = h("div", { class: "notices" });
   view.inputs = buildInputSection();
   view.notices = h("div", { class: "notices" });
   view.activityNote = h("span", { class: "note" });
   view.timeline = h("ol", { class: "timeline", "aria-label": "Activity" });
+  view.outputHead = h("span", {});
   view.outputNote = h("span", { class: "note" });
   view.earlier = h("button", { type: "button", class: "text-button", text: "Load earlier", onclick: loadEarlier });
-  view.output = h("pre", { class: "output", tabindex: "0", "aria-label": "Output" });
+  view.whole = h("button", { type: "button", class: "text-button", onclick: toggleWhole });
+  view.copyOutput = copyButton(() => shownOutput().text, "this text");
+  view.output = h("div", {
+    class: "output reply",
+    tabindex: "0",
+    role: "region",
+    "aria-label": "What the agent wrote",
+  });
+  view.shownText = null;
   view.children = h("section", { class: "block" });
   view.childNodes = new Map();
   view.childList = null;
   view.noticeSignature = null;
   view.permissionNodes = new Map();
   view.inputNodes = new Map();
+  view.facts = h("dl", { class: "facts" });
+  const control = buildControls();
 
   els.detail.replaceChildren(
     h("button", { type: "button", class: "text-button back", text: "← All runs", onclick: () => select(null) }),
-    view.head,
+    h(
+      "header",
+      { class: "detail-head" },
+      h("div", { class: "detail-top" }, view.title, view.endActions),
+      view.line,
+      view.headStatus,
+      view.task,
+    ),
     view.permissions,
     view.inputs,
     view.notices,
-    buildControls(),
+    h(
+      "section",
+      { class: "block", hidden: true },
+      h(
+        "h3",
+        { class: "block-head" },
+        view.outputHead,
+        h("span", { class: "note" }, view.outputNote, view.earlier, view.whole, view.copyOutput),
+      ),
+      view.output,
+    ),
     view.children,
+    control,
     h(
       "section",
       { class: "block" },
       h("h3", { class: "block-head" }, h("span", { text: "Activity" }), view.activityNote),
       view.timeline,
     ),
-    h(
-      "section",
-      { class: "block" },
-      h(
-        "h3",
-        { class: "block-head" },
-        h("span", { text: "Output" }),
-        h("span", { class: "note" }, view.outputNote, " ", view.earlier),
-      ),
-      view.output,
-    ),
+    h("details", { class: "more-facts" }, h("summary", { text: "IDs, settings and use" }), view.facts),
   );
 }
 
@@ -1039,12 +1041,7 @@ function pathNode(path) {
 }
 
 function fact(label, ...value) {
-  return h(
-    "div",
-    { class: label === "Working directory" ? "wide" : null },
-    h("dt", { text: label }),
-    h("dd", {}, ...value),
-  );
+  return h("div", { class: label === "Folder" ? "wide" : null }, h("dt", { text: label }), h("dd", {}, ...value));
 }
 
 function copyButton(value, label) {
@@ -1056,7 +1053,7 @@ function copyButton(value, label) {
     onclick: async (event) => {
       const button = event.currentTarget;
       try {
-        await navigator.clipboard.writeText(value);
+        await navigator.clipboard.writeText(typeof value === "function" ? value() : value);
         button.textContent = "copied";
       } catch {
         button.textContent = "failed";
@@ -1084,52 +1081,48 @@ function renderDetailHead() {
   let profile = "native";
   if (run.managed_profile) profile = run.profile_reserved ? "MCP-managed, reserved" : "MCP-managed";
 
-  view.head.replaceChildren(
-    h("div", { class: "detail-phase", dataset: { tone: phase.tone } }, dot(phase.tone), phase.label),
-    h(
-      "h2",
-      { class: "detail-title" },
-      run.agent,
-      h("span", { class: "run-model", text: run.model ?? "default model" }),
-    ),
-    h(
-      "dl",
-      { class: "facts" },
-      fact("Run", run.run_id, copyButton(run.run_id, "run ID")),
-      fact("Session", run.session_id, copyButton(run.session_id, "session ID")),
-      fact("Working directory", pathNode(run.path)),
-      fact("Started", `${dateFormat.format(run.created_at * 1000)} · `, sinceNode(run.created_at, "ago")),
-      fact(
-        "Last activity",
-        run.last_activity_at
-          ? h("span", {}, `${run.last_activity_type ?? "event"} · `, sinceNode(run.last_activity_at, "ago"))
-          : "none yet",
-      ),
-      fact("Profile", profile),
-      fact("Subagents", subagentText(run.subagents)),
-      run.usage
-        ? fact(
-            "Tokens",
-            h("span", { title: tokenBreakdown(run.usage) }, `${compact(run.usage.fresh)} new`),
-            ` · ${compact(run.usage.cache_read + run.usage.cache_write)} cached`,
-            h("span", {
-              class: "fact-note",
-              text: ` (in ${compact(run.usage.input)}, out ${compact(run.usage.output)}, reasoning ${compact(run.usage.reasoning)})`,
-            }),
-          )
-        : null,
-      run.usage && run.usage.total > 0
-        ? fact("Cost", h("span", { title: costTitle(run.usage), text: costText(run.usage) }))
-        : null,
-      run.retry_due_at ? fact("Retry", `resumes at ${clockFormat.format(run.retry_due_at * 1000)}`) : null,
-      run.compactions ? fact("Compactions", String(run.compactions)) : null,
-    ),
-    h(
-      "div",
-      { class: "chips" },
-      flags.map(([, label]) => h("span", { class: "badge", text: label })),
-    ),
-  );
+  view.title.textContent = titleOf(run);
+  const line = [
+    h("span", { class: "phase", dataset: { tone: phase.tone } }, dot(phase.tone), phase.label),
+    h("span", { text: run.agent }),
+    h("span", { text: shortModel(run.model), title: run.model ?? null }),
+    h("span", { text: shortPath(run.path), title: run.path }),
+    h("span", { title: dateFormat.format(run.created_at * 1000) }, "started ", sinceNode(run.created_at, "ago")),
+    run.phase === "running" && run.last_activity_at
+      ? h("span", {}, "last active ", sinceNode(run.last_activity_at, "ago"))
+      : null,
+    run.retry_due_at ? h("span", { text: `resumes at ${clockFormat.format(run.retry_due_at * 1000)}` }) : null,
+  ];
+  view.line.replaceChildren(...line.filter(Boolean));
+  view.task.hidden = !state.detail.task;
+  const task = view.task.querySelector("pre");
+  if (task.textContent !== state.detail.task) task.textContent = state.detail.task;
+
+  const facts = [
+    fact("Folder", pathNode(run.path)),
+    fact("Run", run.run_id, copyButton(run.run_id, "run ID")),
+    fact("Session", run.session_id, copyButton(run.session_id, "session ID")),
+    fact("Model", run.model ?? "default model"),
+    fact("Profile", profile),
+    fact("Subagents", subagentText(run.subagents)),
+    run.usage
+      ? fact(
+          "Tokens",
+          h("span", { title: tokenBreakdown(run.usage) }, `${compact(run.usage.fresh)} new`),
+          `, ${compact(run.usage.cache_read + run.usage.cache_write)} cached`,
+        )
+      : null,
+    run.usage && run.usage.total > 0
+      ? fact("Cost", h("span", { title: costTitle(run.usage), text: costText(run.usage) }))
+      : null,
+    run.compactions ? fact("Compactions", String(run.compactions)) : null,
+    flags.length ? fact("In progress", flags.map(([, label]) => label).join(", ")) : null,
+  ];
+  // Rebuilt only on change: a copy button that has the focus keeps it.
+  const signature = JSON.stringify([run.model, profile, run.subagents, run.usage, run.compactions, flags]);
+  if (signature === view.factsSignature && view.facts.childElementCount) return;
+  view.factsSignature = signature;
+  view.facts.replaceChildren(...facts.filter(Boolean));
 }
 
 function pendingQuestion(activity) {
@@ -1230,6 +1223,28 @@ function savedRule(permission) {
   return null;
 }
 
+const PERMISSION_LABELS = { resources: "For" };
+const PERMISSION_TITLES = {
+  bash: "Run a command",
+  shell: "Run a command",
+  edit: "Change files",
+  subagent: "Start a subagent",
+  webfetch: "Open a web page",
+  external_directory: "Reach outside the project folder",
+};
+
+// IDs that say where in the session a request came from, and nothing about
+// what it would allow. Anything else a request holds is always shown.
+function isReference(source) {
+  return (
+    source !== null &&
+    typeof source === "object" &&
+    Object.entries(source).every(
+      ([key, value]) => ["type", "id", "messageID", "callID"].includes(key) && /^\w{1,80}$/.test(value),
+    )
+  );
+}
+
 function permissionBlock(permission, run) {
   const title = permission.action ?? permission.permission ?? permission.type ?? "Permission request";
   const rows = [];
@@ -1237,12 +1252,9 @@ function permissionBlock(permission, run) {
     if (value === undefined || value === null || value === "") return;
     rows.push(h("dt", { text: label }), h("dd", { text: exact(value) }));
   };
-  add("Request", permission.id);
-  add(
-    "Session",
-    permission.sessionID === run.session_id ? `${permission.sessionID} (root)` : `${permission.sessionID} (child)`,
-  );
+  if (permission.sessionID !== run.session_id) add("Asked by", `the subagent in session ${permission.sessionID}`);
   const shown = new Set(["id", "sessionID", "action", "permission", "type"]);
+  if (isReference(permission.source)) shown.add("source");
   const rule = savedRule(permission);
   if (rule) shown.add(rule.key);
   // Nested objects become dotted rows so that strings keep their real line
@@ -1258,7 +1270,7 @@ function permissionBlock(permission, run) {
   for (const [key, value] of Object.entries(permission)) {
     if (shown.has(key)) continue;
     detailed = true;
-    addAll(key, value, 0);
+    addAll(PERMISSION_LABELS[key] ?? key, value, 0);
   }
   if (rule) {
     const everything = rule.patterns.some((pattern) => pattern.trim() === "*");
@@ -1273,7 +1285,7 @@ function permissionBlock(permission, run) {
   return h(
     "div",
     { class: "permission" },
-    h("p", {}, h("strong", { text: exact(title) })),
+    h("p", {}, h("strong", { text: PERMISSION_TITLES[title] ?? exact(title), title: exact(title) })),
     h("dl", { class: "kv" }, rows),
     detailed
       ? null
@@ -1388,7 +1400,7 @@ function dismissText() {
 }
 
 function sessionLabel(sessionId, run) {
-  return sessionId === run.session_id ? "root session" : `child session ${sessionId}`;
+  return sessionId === run.session_id ? "" : `in the subagent session ${sessionId}`;
 }
 
 function inputHeadline(input) {
@@ -1701,7 +1713,8 @@ function renderInputs() {
   });
 
   view.inputs.hidden = nodes.length === 0;
-  view.inputHeading.textContent = plural(nodes.length, "pending input request", "pending input requests");
+  view.inputHeading.hidden = nodes.length < 2;
+  view.inputHeading.textContent = `${nodes.length} questions are waiting`;
   const told = dismissText();
   view.inputHint.textContent = told ? `Dismiss tells the agent: ‘${told}’` : "";
   // Move nodes only when the order changes, so a focused field keeps focus.
@@ -1735,7 +1748,12 @@ function renderNotices() {
           h(
             "section",
             { class: "notice", dataset: { tone: "attn" } },
-            h("h3", { text: plural(permissions.length, "pending permission", "pending permissions") }),
+            h("h3", {
+              text:
+                permissions.length === 1
+                  ? "The agent asks for permission"
+                  : `The agent asks for ${permissions.length} permissions`,
+            }),
             permissionNodes(permissions, run),
           ),
         ]
@@ -1770,6 +1788,12 @@ function renderNotices() {
         { class: "notice", dataset: { tone: "fail" } },
         h("h3", { text: "Error" }),
         h("pre", { text: run.error }),
+        run.phase === "failed"
+          ? h("p", {
+              class: "hint",
+              text: "You can continue this run below: send it a message, after choosing another model if this one is the problem.",
+            })
+          : null,
       ),
     );
   }
@@ -1893,16 +1917,45 @@ function renderTimeline() {
     : plural(cursor, "event", "events");
 }
 
+// The final reply of a run that has stopped, or all that it wrote.
+function shownOutput() {
+  const { output, replyOffset, whole, run } = state.detail;
+  const from = replyOffset === null ? -1 : replyOffset - output.start;
+  const hasReply = !LIVE.has(run.phase) && from > 0 && from < output.text.length;
+  return { hasReply, text: hasReply && !whole ? output.text.slice(from) : output.text };
+}
+
+function outputTitle(phase, hasReply) {
+  if (LIVE.has(phase)) return "Written so far";
+  if (phase === "completed") return hasReply && state.detail.whole ? "Everything it wrote" : "Result";
+  return "Last thing it wrote";
+}
+
+function toggleWhole() {
+  state.detail.whole = !state.detail.whole;
+  renderOutput();
+  view.output.scrollTop = 0;
+}
+
 function renderOutput() {
-  const { output } = state.detail;
-  const follow = stuckToBottom(view.output);
-  view.output.textContent = output.text;
-  if (follow) view.output.scrollTop = view.output.scrollHeight;
-  const shown =
-    output.text.length < output.total ? `, showing the last ${numberFormat.format(output.text.length)}` : "";
-  view.outputNote.textContent = `${plural(output.total, "character", "characters")}${shown}`;
-  view.earlier.hidden = output.start <= 0 || state.detail.earlierGone;
+  const { output, run, whole } = state.detail;
+  const { hasReply, text } = shownOutput();
+  const live = LIVE.has(run.phase);
+  view.output.parentElement.hidden = !text && run.phase !== "running";
+  view.outputHead.textContent = outputTitle(run.phase, hasReply);
+  view.whole.hidden = !hasReply;
+  view.whole.textContent = whole ? "Show the final reply only" : "Show everything it wrote";
+  view.copyOutput.hidden = !text;
+  const partial = output.text.length < output.total && (whole || !hasReply);
+  view.outputNote.textContent = partial ? `the last ${numberFormat.format(output.text.length)} characters` : "";
+  view.earlier.hidden = !partial || output.start <= 0 || state.detail.earlierGone;
   view.earlier.disabled = state.detail.earlierBusy;
+  // Left alone while unchanged, so that a selection in it survives.
+  if (view.shownText === text) return;
+  const follow = live && (view.shownText === null || stuckToBottom(view.output));
+  view.shownText = text;
+  view.output.replaceChildren(...replyNodes(text));
+  if (follow) view.output.scrollTop = view.output.scrollHeight;
 }
 
 async function loadEarlier() {
@@ -2172,10 +2225,11 @@ async function postTo(url, body) {
   return payload;
 }
 
-function setStatus(text, tone) {
-  view.controlStatus.textContent = text;
-  if (tone) view.controlStatus.dataset.tone = tone;
-  else delete view.controlStatus.dataset.tone;
+// Said next to the control that was used: those that end a run are at the top.
+function setStatus(key, text, tone) {
+  const line = ["cancel", "delete"].includes(key) ? view.headStatus : view.controlStatus;
+  line.textContent = text;
+  line.dataset.tone = tone;
 }
 
 // One control per key and run at a time; the outcome lands in the status line.
@@ -2184,15 +2238,16 @@ async function runControl(key, action, body, messages) {
   const token = `${runId}:${key}`;
   if (!runId || state.inflight.has(token)) return;
   state.inflight.add(token);
-  setStatus(messages.busy, "run");
+  setStatus(key, messages.busy, "run");
   refreshControls();
   try {
     const result = await post(runId, action, body);
     const text = messages.done(result, runId);
-    if (state.selectedId === runId) setStatus(text, "done");
+    if (state.selectedId === runId) setStatus(key, text, "done");
   } catch (error) {
     if (state.selectedId === runId && view.controlStatus) {
       setStatus(
+        key,
         error instanceof ControlError ? error.message : `Could not reach the service (${error.message}).`,
         "fail",
       );
@@ -2244,7 +2299,7 @@ function buildControls() {
     class: "message",
     rows: 3,
     maxlength: MAX_MESSAGE_CHARS,
-    placeholder: "Message the agent…",
+    placeholder: "Ask for more, correct it or give it something else to do",
     "aria-label": "Message to the agent",
     spellcheck: "true",
     oninput: () => {
@@ -2291,7 +2346,12 @@ function buildControls() {
     ),
   );
 
-  view.modelSelect = h("select", { "aria-label": "Model for the next turn", onchange: renderControls });
+  view.modelSelect = h("select", {
+    "aria-label": "Model for the next turn",
+    onchange: renderControls,
+    // Asked for only when wanted: OpenCode may have to be started for it.
+    onfocus: () => loadModels().then(renderControls, () => {}),
+  });
   view.switchModel = h("button", { type: "button", class: "button", text: "Switch", onclick: switchModel });
   view.cancel = confirmable(
     h("button", { type: "button", class: "button", dataset: { tone: "fail" }, text: "Cancel run" }),
@@ -2324,12 +2384,12 @@ function buildControls() {
     view.switchModel,
   );
   view.endActions = h("div", { class: "end-actions" }, view.cancel, view.deleteRun);
-  view.controlRow = h("div", { class: "control-row" }, view.modelField, view.subagentField, view.endActions);
+  view.controlRow = h("div", { class: "control-row" }, view.modelField, view.subagentField);
 
   view.control = h(
     "section",
     { class: "block control" },
-    h("h3", { class: "block-head" }, h("span", { text: "Control" }), view.controlStatus),
+    h("h3", { class: "block-head" }, h("span", { text: "Message the agent" }), view.controlStatus),
     view.composer,
     view.controlRow,
   );
@@ -2337,17 +2397,24 @@ function buildControls() {
 }
 
 function syncModelOptions(run) {
-  const allowed = state.snapshot?.service?.model_policy?.allowed_models ?? [];
+  const policy = state.snapshot?.service?.model_policy ?? {};
   const current = run.model ?? "";
-  const signature = JSON.stringify([allowed, current]);
+  // A run stays with the program it started in.
+  const codex = current.startsWith("codex/");
+  const offered = new Set([...(policy.allowed_models ?? []), ...state.models.map((item) => item.model)]);
+  const choices = [...offered].filter((model) => model.startsWith("codex/") === codex);
+  const signature = JSON.stringify([choices, current]);
   if (view.modelSelect.dataset.signature === signature) return;
+  const chosen = view.modelSelect.value;
   view.modelSelect.dataset.signature = signature;
-  const choices = allowed.map((model) => h("option", { value: model, text: model }));
-  if (current && !allowed.includes(current)) {
-    choices.unshift(h("option", { value: current, disabled: true, text: `${current} (no longer allowed)` }));
+  const groups = new Map();
+  for (const model of [...(current && !offered.has(current) ? [current] : []), ...choices].sort()) {
+    const provider = model.slice(0, model.indexOf("/"));
+    if (!groups.has(provider)) groups.set(provider, []);
+    groups.get(provider).push(h("option", { value: model, text: shortModel(model) }));
   }
-  view.modelSelect.replaceChildren(...choices);
-  view.modelSelect.value = current;
+  view.modelSelect.replaceChildren(...[...groups].map(([label, options]) => h("optgroup", { label }, options)));
+  view.modelSelect.value = chosen && offered.has(chosen) ? chosen : current;
 }
 
 function syncSubagentOptions(run) {
@@ -2422,7 +2489,7 @@ function renderControls() {
   view.deleteRun.title = blocked ? `${blocker} first` : view.deleteRun.title;
 
   view.endActions.hidden = view.cancel.hidden && view.deleteRun.hidden;
-  view.controlRow.hidden = view.modelField.hidden && view.subagentField.hidden && view.endActions.hidden;
+  view.controlRow.hidden = view.modelField.hidden && view.subagentField.hidden;
   view.control.hidden = view.composer.hidden && view.controlRow.hidden && !view.controlStatus.textContent;
 }
 
@@ -2509,7 +2576,7 @@ function deleteRun() {
       busy: "Deleting…",
       done: (result, runId) => {
         const sessions = plural(result.sessions_deleted ?? 0, "OpenCode session", "OpenCode sessions");
-        state.notice = `Deleted ${runId} and its ${sessions}.`;
+        state.notice = `Deleted the run and its ${sessions}.`;
         if (state.selectedId === runId) select(null);
         return "Deleted.";
       },
@@ -2554,55 +2621,199 @@ function tick() {
   }
 }
 
-// ---------------------------------------------------------------- run limit
+// ---------------------------------------------------------------- settings
 
-const limitView = {
-  dialog: document.getElementById("limit-dialog"),
-  form: document.getElementById("limit-form"),
-  input: document.getElementById("limit-input"),
-  hint: document.getElementById("limit-hint"),
-  status: document.getElementById("limit-status"),
-  cancel: document.getElementById("limit-cancel"),
-  save: document.getElementById("limit-save"),
+const settings = {
+  dialog: document.getElementById("settings"),
+  form: document.getElementById("settings-form"),
+  modelNow: document.getElementById("model-now"),
+  modelMissing: document.getElementById("model-missing"),
+  filter: document.getElementById("model-filter"),
+  list: document.getElementById("model-list"),
+  effortField: document.getElementById("effort-field"),
+  effort: document.getElementById("effort"),
+  limit: document.getElementById("limit-input"),
+  limitHint: document.getElementById("limit-hint"),
+  facts: document.getElementById("service-facts"),
+  status: document.getElementById("settings-status"),
+  save: document.getElementById("settings-save"),
+  // The model picked in the list, without its effort; null while unchanged.
+  picked: null,
 };
 
-function openLimitDialog() {
+async function loadModels() {
+  if (state.models.length && Date.now() - state.modelsAt < MODELS_FRESH_MS) return;
+  const response = await fetch("/api/models", { cache: "no-store" });
+  if (response.status === 401) {
+    showSignedOut();
+    throw new ControlError("This browser is no longer signed in.");
+  }
+  const body = await response.json();
+  if (!body.ok) throw new ControlError(body.error);
+  state.models = body.models;
+  state.modelsAt = Date.now();
+}
+
+function price(model) {
+  if (model.free) return "free";
+  const { input, output } = model.cost_per_mtok ?? {};
+  // Zero without being free: paid for by a subscription, or self-hosted.
+  if (!input && !output) return "";
+  return `$${input} in, $${output} out`;
+}
+
+function currentDefault() {
+  return state.snapshot?.service?.model_policy?.default_model ?? "";
+}
+
+function renderDefault() {
+  const model = currentDefault();
+  const offered = !state.models.length || state.models.some((item) => item.model === model.split("#")[0]);
+  settings.modelNow.textContent = model;
+  settings.modelMissing.hidden = offered;
+}
+
+function renderModels() {
+  const terms = settings.filter.value.toLowerCase().split(/\s+/).filter(Boolean);
+  const chosen = settings.picked ?? currentDefault().split("#")[0];
+  const found = state.models.filter((model) => {
+    const text = `${model.model} ${model.name ?? ""} ${model.free ? "free" : ""}`.toLowerCase();
+    return terms.every((term) => text.includes(term));
+  });
+  found.sort((a, b) => Number(b.model === chosen) - Number(a.model === chosen));
+  const rows = found.slice(0, MODELS_SHOWN).map((model) =>
+    h(
+      "label",
+      { class: "model" },
+      h("input", {
+        type: "radio",
+        name: "default-model",
+        value: model.model,
+        checked: model.model === chosen,
+        onchange: () => {
+          settings.picked = model.model;
+          renderEffort();
+        },
+      }),
+      h("span", { class: "model-name", text: model.name ?? shortModel(model.model) }),
+      h("span", { class: "model-price", text: price(model) }),
+      h("span", { class: "model-id", text: model.model }),
+      h("span", {
+        class: "model-price",
+        text: model.context_tokens ? `${compact(model.context_tokens)} context` : "",
+      }),
+    ),
+  );
+  if (!rows.length) {
+    rows.push(h("p", { class: "empty", text: state.models.length ? "No model matches." : "Loading models…" }));
+  } else if (found.length > rows.length) {
+    rows.push(h("p", { class: "empty", text: `${found.length - rows.length} more: type to narrow the list.` }));
+  }
+  settings.list.replaceChildren(...rows);
+  renderEffort();
+}
+
+function renderEffort() {
+  const [base, effort = ""] = currentDefault().split("#");
+  const chosen = settings.picked ?? base;
+  const variants = state.models.find((model) => model.model === chosen)?.variants ?? [];
+  settings.effortField.hidden = !variants.length;
+  if (settings.effort.dataset.model === chosen) return;
+  settings.effort.dataset.model = chosen;
+  settings.effort.replaceChildren(
+    h("option", { value: "", text: "the model's own" }),
+    ...variants.map((name) => h("option", { value: name, text: name })),
+  );
+  settings.effort.value = chosen === base ? effort : "";
+}
+
+function renderServiceFacts() {
+  const { service, dashboard } = state.snapshot;
+  const { opencode } = service;
+  let retention = "kept until you delete them";
+  if (service.retention_days > 0) {
+    retention = `deleted ${plural(service.retention_days, "day", "days")} after their last change`;
+    if (service.prune_dry_run) retention += " (trial only: nothing is deleted)";
+    else if (!service.retention_task_running) retention += " (but the clean-up has stopped)";
+  }
+  const rows = [
+    ["Address for clients", dashboard?.mcp_url],
+    ["OpenCode", opencode.running ? `running, process ${opencode.pid}` : "starts with the first run"],
+    ["Finished runs", retention],
+    ["Version", dashboard?.version],
+    ["Data folder", dashboard?.deployment],
+  ].filter(([, value]) => value);
+  settings.facts.replaceChildren(
+    ...rows.flatMap(([label, value]) => [h("dt", { text: label }), h("dd", { text: value })]),
+  );
+}
+
+async function openSettings() {
   const capacity = state.snapshot?.service?.capacity;
   if (!capacity) return;
   const ceiling = capacity.limit_ceiling ?? 500;
-  limitView.input.value = String(capacity.max);
-  limitView.input.max = String(ceiling);
-  limitView.hint.textContent =
-    `${plural(capacity.occupied, "run is", "runs are")} active now. ` +
-    `The service started with a limit of ${capacity.configured_max}; the highest allowed is ${ceiling}.`;
-  limitView.status.textContent = "";
-  limitView.dialog.showModal();
-  limitView.input.select();
+  settings.picked = null;
+  settings.filter.value = "";
+  delete settings.effort.dataset.model;
+  renderDefault();
+  settings.limit.value = String(capacity.max);
+  settings.limit.max = String(ceiling);
+  settings.limitHint.textContent =
+    `${plural(capacity.occupied, "run is", "runs are")} active now. A lower limit stops none of them; ` +
+    "new ones are refused until enough have finished.";
+  settings.status.textContent = "";
+  renderServiceFacts();
+  renderModels();
+  settings.dialog.showModal();
+  try {
+    await loadModels();
+    renderDefault();
+    renderModels();
+  } catch (error) {
+    settings.list.replaceChildren(h("p", { class: "empty", text: `The models could not be listed. ${error.message}` }));
+  }
 }
 
-async function saveLimit(event) {
+async function saveSettings(event) {
   event.preventDefault();
-  const value = Number(limitView.input.value);
-  const ceiling = Number(limitView.input.max);
-  if (!Number.isInteger(value) || value < 1 || value > ceiling) {
-    limitView.status.textContent = `Enter a whole number from 1 to ${ceiling}.`;
-    limitView.input.focus();
+  const { capacity } = state.snapshot.service;
+  const limit = Number(settings.limit.value);
+  const ceiling = Number(settings.limit.max);
+  if (!Number.isInteger(limit) || limit < 1 || limit > ceiling) {
+    settings.status.textContent = `Enter a whole number of runs from 1 to ${ceiling}.`;
+    settings.limit.focus();
     return;
   }
-  limitView.save.disabled = true;
-  limitView.status.textContent = "";
+  const base = settings.picked ?? currentDefault().split("#")[0];
+  const effort = settings.effortField.hidden ? "" : settings.effort.value;
+  // Without a list there is nothing to tell a changed effort by.
+  const model = state.models.length ? base + (effort ? `#${effort}` : "") : currentDefault();
+  settings.save.disabled = true;
+  settings.status.textContent = "";
   try {
-    await postTo("/api/service/limit", { max_concurrent_runs: value });
-    limitView.dialog.close();
+    if (model !== currentDefault()) await postTo("/api/service/model", { default_model: model });
+    if (limit !== capacity.max) await postTo("/api/service/limit", { max_concurrent_runs: limit });
+    settings.dialog.close();
   } catch (error) {
-    limitView.status.textContent = error instanceof Error ? error.message : String(error);
+    settings.status.textContent = error instanceof Error ? error.message : String(error);
   } finally {
-    limitView.save.disabled = false;
+    settings.save.disabled = false;
   }
 }
 
-limitView.form.addEventListener("submit", saveLimit);
-limitView.cancel.addEventListener("click", () => limitView.dialog.close());
+settings.form.addEventListener("submit", saveSettings);
+settings.filter.addEventListener("input", renderModels);
+settings.filter.addEventListener("keydown", (event) => {
+  // Enter looks for a model; it must not save the form.
+  if (event.key === "Enter") event.preventDefault();
+});
+document.getElementById("settings-cancel").addEventListener("click", () => settings.dialog.close());
+document.getElementById("open-settings").addEventListener("click", openSettings);
+els.usageToggle.addEventListener("click", () => {
+  state.usageOpen = !state.usageOpen;
+  writePreference(USAGE_KEY, state.usageOpen);
+  renderUsage();
+});
 
 // ---------------------------------------------------------------- start
 

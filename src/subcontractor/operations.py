@@ -294,6 +294,13 @@ class RunOperations:
         except Exception as exc:  # noqa: BLE001 - MCP boundary
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    async def set_default_model(self, value: object) -> dict[str, Any]:
+        """Choose the model of new runs that name none."""
+        try:
+            return await self.controller.set_default_model(value)
+        except Exception as exc:  # noqa: BLE001 - MCP boundary
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     async def set_compaction_model(self, value: object) -> dict[str, Any]:
         """Choose which model writes compaction summaries for runs."""
         try:

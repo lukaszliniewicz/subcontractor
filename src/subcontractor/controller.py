@@ -66,6 +66,7 @@ from subcontractor.quota import (
     read_codex_quota,
     read_go_quota,
 )
+from subcontractor.run_titles import MAX_TASK_CHARS, run_title
 from subcontractor.state_store import RunStore
 from subcontractor.usage import Sums, UsageLedger, parse_session_usage, run_sums
 
@@ -1341,6 +1342,10 @@ def _reply_flag(reply: str | None, *, compacted: bool) -> str | None:
     return None
 
 
+def _saved_text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
 def _saved_flag(value: object) -> str | None:
     return value if isinstance(value, str) and value in REPLY_FLAGS else None
 
@@ -1473,6 +1478,9 @@ class RunState:
     directory: Path
     agent: str
     created_at: float = field(default_factory=time.time)
+    # What the run is about, for lists; runs saved before titles have none.
+    title: str = ""
+    task: str = ""
     phase: RunPhase = "running"
     result: str = ""
     output_base: int = 0
@@ -1502,6 +1510,9 @@ class RunState:
     # The last assistant message at the previous poll; not saved.
     newest_assistant: str = ""
     last_output_message_id: str | None = None
+    # Where the newest message's text starts in all output ever produced. Once
+    # the run has finished, that is its final reply.
+    reply_offset: int | None = None
     model: str | None = None
     profile_use: ProfileUse | None = field(default=None, repr=False)
     managed_profile: bool = False
@@ -1742,6 +1753,8 @@ class OpenCodeController:
                 "session_id": run.session_id,
                 "directory": str(run.directory),
                 "agent": run.agent,
+                "title": run.title,
+                "task": run.task,
                 "model": run.model,
                 "managed_profile": run.managed_profile,
                 "awaiting_fresh_idle": run.awaiting_fresh_idle,
@@ -1769,6 +1782,7 @@ class OpenCodeController:
                 "assistant_texts": run.assistant_texts,
                 "tool_states": run.tool_states,
                 "last_output_message_id": run.last_output_message_id,
+                "reply_offset": run.reply_offset,
                 "retry_due_at": run.retry_due_at,
                 "retry_kind": run.retry_kind,
                 "retry_reason": run.retry_reason,
@@ -1876,6 +1890,8 @@ class OpenCodeController:
                     error=payload.get("error"),
                     warning=payload.get("warning"),
                     result=payload.get("result", ""),
+                    title=_saved_text(payload.get("title")),
+                    task=_saved_text(payload.get("task")),
                     model=payload.get("model"),
                     managed_profile=payload.get("managed_profile") is True,
                     awaiting_fresh_idle=payload.get("awaiting_fresh_idle") is True,
@@ -1936,6 +1952,11 @@ class OpenCodeController:
                         "dict[str, str]", payload.get("tool_states") or {}
                     ),
                     last_output_message_id=payload.get("last_output_message_id"),
+                    reply_offset=(
+                        offset
+                        if type(offset := payload.get("reply_offset")) is int
+                        else None
+                    ),
                     **_saved_retry_state(payload),
                     compactions=_saved_count(payload.get("compactions")),
                     compaction_ids=_saved_ids(payload.get("compaction_ids")),
@@ -2567,6 +2588,7 @@ class OpenCodeController:
         return [
             {
                 "run_id": r.run_id,
+                **({"title": r.title} if r.title else {}),
                 "session_id": r.session_id,
                 "path": str(r.directory),
                 "agent": r.agent,
@@ -2584,8 +2606,8 @@ class OpenCodeController:
         Synchronous and side-effect free: it performs no I/O and reads only
         counters and metadata already held in memory, so one snapshot is
         consistent within a single event-loop step. Run output, activity
-        payloads, task prompts, permission contents and credentials are never
-        included.
+        payloads, permission contents and credentials are never included; of
+        the task only the title, which may be its first line.
         """
         process = self._process
         running = process is not None and process.returncode is None
@@ -2647,6 +2669,7 @@ class OpenCodeController:
         return RunObservation(
             run_id=run.run_id,
             session_id=run.session_id,
+            title=run.title,
             agent=run.agent,
             model=run.model,
             path=str(run.directory),
@@ -2728,6 +2751,8 @@ class OpenCodeController:
             output_tail=tail,
             output_tail_offset=total - len(tail),
             output_total=total,
+            reply_offset=run.reply_offset,
+            task=run.task,
         )
 
     @staticmethod
@@ -3388,7 +3413,9 @@ class OpenCodeController:
         until: WaitUntil = "activity",
         subagents: SubagentSetting = "inherit",
         fallback_models: tuple[str, ...] | None = None,
+        title: str | None = None,
     ) -> dict[str, Any]:
+        name = run_title(title, task)
         effective_model = await self.select_model(model)
         if fallback_models is not None:
             fallback_models = await self.check_fallback_models(fallback_models)
@@ -3412,7 +3439,7 @@ class OpenCodeController:
                 # reservation until an operator verifies that uncertainty.
                 profile_use.creation_attempted = True
             body: dict[str, Any] = {
-                "title": task.strip()[:120],
+                "title": name,
                 "location": {"directory": str(directory)},
                 "agent": agent,
                 "model": self._model_body(effective_model),
@@ -3451,6 +3478,8 @@ class OpenCodeController:
                 session_id=session_id,
                 directory=directory,
                 agent=agent,
+                title=name,
+                task=task.strip()[:MAX_TASK_CHARS],
                 model=effective_model,
                 profile_use=profile_use,
                 managed_profile=profile_use is not None,
@@ -4322,9 +4351,9 @@ class OpenCodeController:
                             else:
                                 # Append only, keeping the suffix's trailing
                                 # whitespace: the next poll continues after it.
-                                run.result += (
-                                    _paragraph_break(run.result) + suffix.lstrip()
-                                )
+                                run.result += _paragraph_break(run.result)
+                                run.reply_offset = run.output_base + len(run.result)
+                                run.result += suffix.lstrip()
                             run.last_output_message_id = message_id
                             if len(run.result) > _MAX_RETAINED_OUTPUT_CHARS:
                                 dropped = len(run.result) - _MAX_RETAINED_OUTPUT_CHARS
@@ -5417,6 +5446,7 @@ class OpenCodeController:
         payload: dict[str, Any] = {
             "ok": run.phase not in {"failed", "cancel_unconfirmed"},
             "run_id": run.run_id,
+            **({"title": run.title} if run.title else {}),
             "session_id": run.session_id,
             "model": run.model,
             "status": run.phase,
@@ -6651,6 +6681,43 @@ class OpenCodeController:
                 return catalogue
             await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
             self._catalogue_expires_at = 0.0
+
+    async def set_default_model(self, value: object) -> dict[str, Any]:
+        """Make ``value`` the model of new runs that name none."""
+        if not isinstance(value, str) or not value.strip():
+            return {"ok": False, "error": "model must be a non-empty string"}
+        try:
+            model = await self.select_model(value.strip())
+            policy = await asyncio.to_thread(
+                self.model_policy.configure,
+                add_models=[model],
+                default_model=model,
+                # Said outright, or the old default would become a fallback.
+                fallback_models=[
+                    item for item in self.model_policy.fallbacks if item != model
+                ],
+            )
+        except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        self._publish_state_change()
+        return {"ok": True, "default_model": policy["default_model"]}
+
+    async def offered_models(self) -> list[dict[str, Any]]:
+        """Models a run may use now, with what helps to choose one."""
+        entries = await self.available_models(detail=True)
+        free = self._free_models
+        return [
+            {
+                **{
+                    key: item.get(key)
+                    for key in ("model", "name", "variants", "context_tokens")
+                },
+                "cost_per_mtok": item.get("cost_per_mtok"),
+                "free": item["model"] in free,
+            }
+            for item in entries
+            if item["enabled"] and item["allowed"] and item.get("tools") is not False
+        ]
 
     async def available_models(self, *, detail: bool = False) -> list[dict[str, Any]]:
         """Describe connected providers' models without connection details."""
