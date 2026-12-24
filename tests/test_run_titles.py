@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from subcontractor.controller import OpenCodeController
+from subcontractor.controller import OpenCodeController, RunState
 from subcontractor.run_titles import MAX_TITLE_CHARS, run_title
 
 if TYPE_CHECKING:
@@ -89,8 +89,6 @@ async def test_the_final_reply_can_be_told_from_what_came_before(
     """The dashboard shows the result first, not the thinking aloud."""
     controller = OpenCodeController("opencode", MODEL)
     run_id = "run_a"
-    from subcontractor.controller import RunState  # noqa: PLC0415
-
     run = RunState(run_id, "ses_1", tmp_path, "plan")
     controller._runs[run_id] = run
     messages: list[dict[str, Any]] = []

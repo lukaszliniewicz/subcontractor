@@ -2,7 +2,7 @@
 // and tables. The text is untrusted: only text nodes are made from it, links
 // stay plain text, and anything not recognised is shown as it was written.
 
-const FENCE = /^\s*(```|~~~)/;
+const FENCE = /^\s*(`{3,}(?=[^`]*$)|~{3,})/;
 const HEADING = /^(#{1,6})\s+(.+?)\s*#*$/;
 const ITEM = /^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$/;
 const TABLE = /^\s*\|.*\|\s*$/;
@@ -79,7 +79,9 @@ export function replyNodes(text) {
     if (!line.trim()) {
       index += 1;
     } else if (fence) {
-      const body = take((next) => !next.trimStart().startsWith(fence[1])).slice(1);
+      // Closed by a line of at least as many of the same marks, and nothing else.
+      const closes = (next) => next.startsWith(fence[1]) && !next.replaceAll(fence[1][0], "");
+      const body = take((next) => !closes(next.trim())).slice(1);
       index += 1;
       nodes.push(element("pre", "", body.join("\n")));
     } else if (TABLE.test(line)) {

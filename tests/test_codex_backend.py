@@ -519,6 +519,10 @@ async def test_what_happens_within_a_turn(lab: Lab) -> None:
     await controller.message(run.run_id, "say done", "steer")
     await _finished(controller, run)
     assert sum(event["type"] == "tool" for event in run.activity) == 3
+    # The final reply is told from the narration before it in the same message.
+    assert run.reply_offset is not None
+    assert run.result.startswith("working")
+    assert run.result[run.reply_offset :] == "done"
     # More calls than are remembered: none is reported a second time.
     run = await _start(controller, "busy 250")
     await _finished(controller, run)

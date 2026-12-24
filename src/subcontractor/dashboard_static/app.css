@@ -1656,11 +1656,14 @@ body.locked {
     padding: 16px;
   }
 
-  body.has-selection .runs {
+  /* Without runs, the way to a first one is all there is to show. */
+  body.has-selection .runs,
+  body.no-runs .runs {
     display: none;
   }
 
-  body.has-selection .detail {
+  body.has-selection .detail,
+  body.no-runs .detail {
     display: block;
   }
 

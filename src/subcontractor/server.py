@@ -186,6 +186,11 @@ async def _start_dashboard() -> RunningDashboard | None:
             state_dir=STATE_PATH.parent,
             version=__version__,
             mcp_url=_mcp_url,
+            # Without the open MCP port, the sign-in is all that protects the
+            # runs, so it ends with the service. One file for each database.
+            sessions_path=STATE_PATH.with_name(f"{STATE_PATH.name}.sign-ins.json")
+            if _mcp_url
+            else None,
         )
     except Exception:
         logging.getLogger(__name__).exception(
@@ -1974,7 +1979,7 @@ def serve(transport: str, host: str = "127.0.0.1", port: int = 8090) -> None:
 
     if transport == "streamable-http":
         shown = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host  # noqa: S104
-        _mcp_url = f"http://{shown}:{port}/mcp"
+        _mcp_url = f"http://{f'[{shown}]' if ':' in shown else shown}:{port}/mcp"
     if transport == "stdio":
         mcp.run(transport="stdio")
     elif transport == "sse":

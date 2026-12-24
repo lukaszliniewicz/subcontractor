@@ -4354,6 +4354,11 @@ class OpenCodeController:
                                 run.result += _paragraph_break(run.result)
                                 run.reply_offset = run.output_base + len(run.result)
                                 run.result += suffix.lstrip()
+                            if in_codex and (last := chunks[-1].lstrip()):
+                                # Its one message a turn holds the narration too.
+                                run.reply_offset = (
+                                    run.output_base + len(run.result) - len(last)
+                                )
                             run.last_output_message_id = message_id
                             if len(run.result) > _MAX_RETAINED_OUTPUT_CHARS:
                                 dropped = len(run.result) - _MAX_RETAINED_OUTPUT_CHARS
@@ -6688,8 +6693,9 @@ class OpenCodeController:
             return {"ok": False, "error": "model must be a non-empty string"}
         try:
             model = await self.select_model(value.strip())
-            policy = await asyncio.to_thread(
-                self.model_policy.configure,
+            # On the event loop, like configure_models: two changes at once
+            # could otherwise leave another policy in memory than on disk.
+            policy = self.model_policy.configure(
                 add_models=[model],
                 default_model=model,
                 # Said outright, or the old default would become a fallback.

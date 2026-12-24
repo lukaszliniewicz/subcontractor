@@ -34,7 +34,7 @@ from subcontractor.operations import DEFAULT_DISMISS_MESSAGE, RunOperations
 from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Coroutine
     from pathlib import Path
 
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -395,7 +395,31 @@ def test_sessions_outlive_the_service_but_links_do_not(
     assert started().valid(session) is False, "no session may last longer than allowed"
 
 
-@pytest.mark.parametrize("damage", ["", "[]", "{", '{"a": "soon"}', '{"a": true}'])
+def test_no_older_session_file_is_left_when_saving_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It could bring back a browser that has been signed out since."""
+    keeper = _keeper(tmp_path)
+    keeper.sessions_path = tmp_path / "sessions.json"
+    first = _sign_in(keeper)
+    write = dashboard.write_private
+
+    def full(path: Path, text: str) -> None:
+        if path == keeper.sessions_path:
+            raise OSError
+        write(path, text)
+
+    monkeypatch.setattr(dashboard, "write_private", full)
+    second = _sign_in(keeper)
+    assert (keeper.valid(first), keeper.valid(second)) == (True, True)
+    assert _exists(keeper.sessions_path) is False
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["", "[]", "{", '{"a": "soon"}', '{"a": true}', "[" * 200_000],
+    ids=["empty", "list", "cut", "text", "true", "nested"],
+)
 def test_damaged_session_files_are_ignored(tmp_path: Path, damage: str) -> None:
     """Signing in again is the worst that can happen."""
     keeper = _keeper(tmp_path)
@@ -1426,6 +1450,28 @@ async def test_event_stream_closes_with_one_final_snapshot(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+async def test_state_events_end_with_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An open stream must not outlast the sign-in that opened it."""
+    monkeypatch.setattr(dashboard, "REFRESH_INTERVAL_S", 0.05)
+    monkeypatch.setattr(dashboard, "MAX_SESSIONS", 1)
+    keeper = _keeper(tmp_path)
+    routes = DashboardRoutes(
+        _operations(OpenCodeController("opencode", "provider/model"), tmp_path),
+        keeper,
+        _META,
+        _COOKIE,
+    )
+    frames = cast("AsyncGenerator[str, None]", routes.state_events(_sign_in(keeper)))
+    assert await anext(frames) == "retry: 3000\n\n"
+    assert "event: state" in await anext(frames)
+    _sign_in(keeper)  # Another browser takes the only place.
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(frames), timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_state_events_reacts_to_changes_and_keeps_refreshing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1433,10 +1479,9 @@ async def test_state_events_reacts_to_changes_and_keeps_refreshing(
     controller = OpenCodeController("opencode", "provider/model")
     run = RunState("run_1a2b", "ses_1a2b", tmp_path, "plan")
     controller._runs[run.run_id] = run
-    routes = DashboardRoutes(
-        _operations(controller, tmp_path), _keeper(tmp_path), _META, _COOKIE
-    )
-    frames = cast("AsyncGenerator[str, None]", routes.state_events())
+    keeper = _keeper(tmp_path)
+    routes = DashboardRoutes(_operations(controller, tmp_path), keeper, _META, _COOKIE)
+    frames = cast("AsyncGenerator[str, None]", routes.state_events(_sign_in(keeper)))
     try:
         started = time.monotonic()
         first = await asyncio.wait_for(anext(frames), timeout=1)
@@ -1813,3 +1858,40 @@ async def test_starting_the_dashboard_is_optional_and_survives_failure(
         assert await server._start_dashboard() is None
     messages = [record.getMessage() for record in caplog.records]
     assert any("dashboard failed to start" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_sign_ins_are_kept_for_one_database_and_only_beside_an_open_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Over stdio the sign-in protects the runs alone, so it ends with the server."""
+    monkeypatch.setenv(
+        "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
+    )
+    from subcontractor import server  # noqa: PLC0415
+
+    kept: list[object] = []
+
+    async def start(*_args: object, **options: object) -> object:
+        kept.append(options["sessions_path"])
+        raise OSError
+
+    def run(*_args: object, **_options: object) -> None:
+        """Serve nothing."""
+
+    def close(serving: Coroutine[Any, Any, None]) -> None:
+        serving.close()
+
+    monkeypatch.setattr(server, "DASHBOARD_PORT", 8095)
+    monkeypatch.setattr(server, "start_dashboard", start)
+    monkeypatch.setattr(server, "STATE_PATH", tmp_path / "one.sqlite3")
+    monkeypatch.setattr(server, "_mcp_url", None)
+    monkeypatch.setattr(server.mcp, "run", run)
+    monkeypatch.setattr(server, "_refresh_profiles", run)
+    monkeypatch.setattr(server.asyncio, "run", close)
+    server.serve("stdio")
+    await server._start_dashboard()
+    server.serve("streamable-http", "::1", 8090)
+    assert server._mcp_url == "http://[::1]:8090/mcp"
+    await server._start_dashboard()
+    assert kept == [None, tmp_path / "one.sqlite3.sign-ins.json"]
