@@ -398,13 +398,54 @@ async def test_a_model_may_still_be_loading_just_after_the_start(
     controller, calls = _warming_controller(
         monkeypatch, [NATIVE_MODELS, NATIVE_MODELS, late], model_access="catalogue"
     )
-    controller._backend_started_at = time.time()
+    # It loads them when first asked, however long it has been running.
+    controller._backend_started_at = time.time() - 60
+    controller._loading_until = {"/api/model": math.inf}
     assert await controller.select_model("late/model") == "late/model"
     assert len(calls) == 3
+    assert 0 < controller._loading_until["/api/model"] - time.monotonic() <= 15
     # Later, a model that is not there does not exist.
-    controller._backend_started_at = time.time() - 60
+    controller._loading_until = {"/api/model": time.monotonic()}
     with pytest.raises(ValueError, match="not reported"):
         await controller.select_model("late/other")
+
+
+@pytest.mark.asyncio
+async def test_a_list_that_stopped_growing_is_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Someone without the preset's plan need not wait the whole time for it."""
+    monkeypatch.setattr("subcontractor.controller._CATALOGUE_STEADY_S", 0.3)
+    controller, _calls = _warming_controller(
+        monkeypatch, [[], [], NATIVE_MODELS], real_sleep=True, catalogue_settle_s=0
+    )
+    controller._loading_until = {"/api/model": math.inf}
+    began = time.monotonic()
+    catalogue = await controller.catalogue_with("late/model")
+    assert DEEPSEEK in catalogue
+    assert 0.3 <= time.monotonic() - began < 8
+
+
+@pytest.mark.asyncio
+async def test_a_slow_codex_does_not_use_up_the_time_for_opencode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenCode's list is complete before Codex is asked, and only once."""
+    controller, calls = _warming_controller(
+        monkeypatch, [[], NATIVE_MODELS], real_sleep=True, catalogue_settle_s=1
+    )
+    controller.codex_enabled = True
+    asked: list[int] = []
+
+    async def models() -> list[dict[str, Any]]:
+        asked.append(len(calls))
+        return [{**NATIVE_MODELS[0], "providerID": "codex", "id": "gpt"}]
+
+    monkeypatch.setattr(controller._codex, "models", models)
+    catalogue = await controller.model_catalogue()
+    assert asked == [2]
+    assert {DEEPSEEK, "codex/gpt"} <= set(catalogue)
+    assert controller.catalogue_missing_providers == ()
 
 
 @pytest.mark.asyncio
@@ -419,7 +460,7 @@ async def test_mcp_servers_may_still_be_connecting_just_after_the_start(
     controller, calls = _warming_controller(
         monkeypatch, [[], listed("connecting"), listed("connected")]
     )
-    controller._backend_started_at = time.time()
+    controller._loading_until = {"/api/mcp": math.inf}
     assert await controller.mcp_servers(["tracker"]) == {"tracker": "connected"}
     assert len(calls) == 3
 

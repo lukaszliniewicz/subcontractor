@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import math
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -119,6 +120,15 @@ async def test_doctor_reports_retained_failure_separately_from_api_health(
     assert "path" not in failure
     probe.assert_awaited_once()
     jobs_api.assert_awaited_once()
+
+    # OpenCode may still be loading the model, which is no reason for an alarm.
+    controller._loading_until = {"/api/model": math.inf}
+    default = {"provider/model": frozenset[str]()}
+    offered.side_effect = [{"opencode/gratis": frozenset()}, default, default]
+    result = json.loads(await service.doctor())
+    assert (result["model_available"], result["problems"]) == (True, [])
+    controller._loading_until = {}
+    offered.side_effect = None
 
     # Whether Codex can be used is another question than whether it is named.
     controller.model_policy.default = "codex/some-model"

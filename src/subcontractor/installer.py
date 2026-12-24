@@ -307,6 +307,7 @@ async def _check_model(url: str, model: str) -> None:
 
 async def _choose_model(url: str, options: Options, say: Callable[[str], None]) -> str:
     """Make sure the default model can be used here, and return it."""
+    say("Asking OpenCode for its models; the first time takes a few seconds...")
     report = await call(url, "doctor")
     # Before 0.13, "ok" only said that the program could be run.
     if not report.get("ok") or report.get("api_ok") is False:

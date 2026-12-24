@@ -611,7 +611,8 @@ async def _default_model_problem() -> str | None:
     """
     default = controller.model_policy.default
     try:
-        offered = await controller.model_catalogue()
+        # Setup would replace a model that is only late with a free one.
+        offered = await controller.catalogue_with(default)
         free = sorted(await controller.free_models())
     except (httpx.HTTPError, OSError, RuntimeError, ValueError):
         return None
