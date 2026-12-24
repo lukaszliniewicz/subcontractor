@@ -185,6 +185,12 @@ async def _start_dashboard() -> RunningDashboard | None:
             port=DASHBOARD_PORT,
             state_dir=STATE_PATH.parent,
             version=__version__,
+            mcp_url=_mcp_url,
+            # Without the open MCP port, the sign-in is all that protects the
+            # runs, so it ends with the service. One file for each database.
+            sessions_path=STATE_PATH.with_name(f"{STATE_PATH.name}.sign-ins.json")
+            if _mcp_url
+            else None,
         )
     except Exception:
         logging.getLogger(__name__).exception(
@@ -199,6 +205,8 @@ async def _start_dashboard() -> RunningDashboard | None:
 
 
 _dashboard: RunningDashboard | None = None
+# Where clients connect, for the dashboard to show; set when serving over HTTP.
+_mcp_url: str | None = None
 
 
 @asynccontextmanager
@@ -1092,8 +1100,13 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
     until: WaitUntil = "activity",
     subagents: str = "inherit",
     fallback_models: str | None = None,
+    title: str | None = None,
 ) -> str:
     """Start a durable agent run and wait briefly for useful progress.
+
+    Give each run a ``title`` of a few words saying what it is for: people see it
+    on the dashboard, and list_runs returns it. Without one, the first line of
+    the task is used.
 
     Returns JSON with a stable ``run_id``. If the agent completes within ``wait_s``
     (default 42s, max 50s), the response includes ``output_text``. Otherwise it
@@ -1156,6 +1169,7 @@ async def run_agent(  # noqa: PLR0913 - explicit MCP tool arguments
             until=until,
             subagents=setting,
             fallback_models=chain,
+            title=title,
         )
     except Exception as exc:  # noqa: BLE001 - MCP boundary returns structured backend errors
         return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -1959,8 +1973,12 @@ def _refresh_profiles() -> None:
 
 def serve(transport: str, host: str = "127.0.0.1", port: int = 8090) -> None:
     """Run the MCP server on the selected transport until it is stopped."""
+    global _mcp_url  # noqa: PLW0603 - one address per service process
     _refresh_profiles()
 
+    if transport == "streamable-http":
+        shown = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host  # noqa: S104
+        _mcp_url = f"http://{f'[{shown}]' if ':' in shown else shown}:{port}/mcp"
     if transport == "stdio":
         mcp.run(transport="stdio")
     elif transport == "sse":

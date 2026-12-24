@@ -53,6 +53,7 @@ class RunObservation(TypedDict):
 
     run_id: str
     session_id: str
+    title: str  # what the run is about; empty for runs saved without one
     agent: str
     model: str | None
     path: str  # working directory
@@ -131,3 +132,7 @@ class RunInspection(TypedDict):
     output_tail: str
     output_tail_offset: int  # absolute offset of the first tail character
     output_total: int  # total output produced, including evicted text
+    # Absolute offset where the newest message starts: the final reply of a run
+    # that has finished. None before any text, and for runs saved without it.
+    reply_offset: int | None
+    task: str  # the instructions the run was started with, bounded

@@ -13,39 +13,55 @@
 <header class="mast">
   <img class="mark" src="/static/favicon.svg" alt="" width="18" height="18">
   <span class="brand">Subcontractor</span>
-  <span class="deploy" id="deployment" title="Deployment (state directory)"></span>
-  <span class="version" id="version"></span>
   <span class="conn" id="connection" data-state="connecting" role="status">Connecting…</span>
+  <span class="mast-problem" id="service-problem"></span>
+  <span class="mast-facts">
+    <span class="capacity" id="capacity"></span>
+    <button type="button" class="mast-button" id="usage-toggle" aria-expanded="false" aria-controls="usage" hidden></button>
+    <button type="button" class="mast-button" id="open-settings">Settings</button>
+  </span>
 </header>
 
-<section class="gauges" id="gauges" aria-label="Service status"></section>
-
-<section class="usage" id="usage" aria-label="Token usage" hidden></section>
+<section class="usage" id="usage" aria-label="Token use by model" hidden></section>
 
 <main class="board">
   <section class="runs" aria-label="Runs">
     <div class="runs-tools">
-      <input type="search" id="filter" placeholder="Filter by agent, model, path or ID" aria-label="Filter runs" autocomplete="off" spellcheck="false">
+      <input type="search" id="filter" placeholder="Find a run" title="Matches the title, agent, model, folder, status and ID" aria-label="Find a run" autocomplete="off" spellcheck="false">
     </div>
     <div id="run-groups"></div>
   </section>
 
-  <section class="detail" id="detail" aria-label="Run detail">
-    <p class="empty">Select a run to see its activity, questions, permissions and output.</p>
-  </section>
+  <section class="detail" id="detail" aria-label="Run detail"></section>
 </main>
 
-<dialog class="sheet" id="limit-dialog" aria-labelledby="limit-title">
-  <form id="limit-form" novalidate>
-    <h2 id="limit-title">Concurrent runs</h2>
-    <p class="sheet-note">How many runs may be active at once. Lowering it stops nothing: running agents carry on, and new launches are refused until enough of them finish.</p>
-    <label class="sheet-field" for="limit-input">Limit</label>
-    <input class="input-line input-number" type="number" id="limit-input" min="1" step="1" inputmode="numeric" required>
-    <p class="sheet-note" id="limit-hint"></p>
-    <p class="sheet-status" id="limit-status" role="status"></p>
-    <div class="sheet-actions">
-      <button type="button" class="button" id="limit-cancel">Cancel</button>
-      <button type="submit" class="button primary" id="limit-save">Save</button>
+<dialog class="sheet" id="settings" aria-labelledby="settings-title">
+  <form id="settings-form" novalidate>
+    <h2 id="settings-title">Settings</h2>
+
+    <fieldset class="sheet-part">
+      <legend>Default model</legend>
+      <p class="sheet-note">For new runs that name no model of their own. Now <strong class="mono" id="model-now"></strong><span class="missing" id="model-missing" hidden>, which cannot be used at the moment: choose another</span></p>
+      <input class="input-line" type="search" id="model-filter" placeholder="Find a model" aria-label="Find a model" autocomplete="off" spellcheck="false">
+      <div class="models" id="model-list" role="radiogroup" aria-label="Default model"></div>
+      <label class="effort" id="effort-field" hidden>Reasoning effort <select id="effort"></select></label>
+    </fieldset>
+
+    <fieldset class="sheet-part">
+      <legend>Runs at once</legend>
+      <p class="sheet-note" id="limit-hint"></p>
+      <input class="input-line input-number" type="number" id="limit-input" aria-label="Runs at once" aria-describedby="limit-hint" min="1" step="1" inputmode="numeric" required>
+    </fieldset>
+
+    <fieldset class="sheet-part">
+      <legend>This service</legend>
+      <dl class="kv" id="service-facts"></dl>
+    </fieldset>
+
+    <div class="sheet-foot">
+      <p class="sheet-status" id="settings-status" role="status"></p>
+      <button type="button" class="button" id="settings-cancel">Close</button>
+      <button type="submit" class="button primary" id="settings-save">Save</button>
     </div>
   </form>
 </dialog>

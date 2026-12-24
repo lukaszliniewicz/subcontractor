@@ -77,7 +77,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "dashboard_static"
 DASHBOARD_HOST = "subagents.localhost"
 LOGIN_URL_FILENAME = "dashboard.url"
 COOKIE_NAME = "subagents_dashboard"
-SESSION_MAX_AGE_S = 7 * 86_400
+SESSION_MAX_AGE_S = 30 * 86_400
 MAX_SESSIONS = 32
 REFRESH_INTERVAL_S = 10.0
 COALESCE_S = 0.25
@@ -116,8 +116,8 @@ _SECURITY_HEADERS = {
 }
 
 
-def write_login_url(path: Path, url: str) -> None:
-    """Atomically replace the private file that holds the login link."""
+def write_private(path: Path, text: str) -> None:
+    """Atomically replace a file that only this user may read."""
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     with contextlib.suppress(FileNotFoundError):
@@ -125,7 +125,7 @@ def write_login_url(path: Path, url: str) -> None:
     fd = os.open(temporary, flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="ascii") as handle:
-            handle.write(f"{url}\n")
+            handle.write(f"{text}\n")
         temporary.replace(path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -139,23 +139,54 @@ def _digest(secret: str) -> str:
 
 @dataclass(slots=True)
 class LoginKeeper:
-    """Single-use login links and in-memory sessions for one service run.
+    """Single-use login links, and the browser sessions they open.
 
-    Nothing here survives a restart: a new link is written on every start,
-    each link works once and is replaced when spent, and sessions die with the
-    process. Only digests of session IDs are kept.
+    A new link is written on every start; each works once and is replaced when
+    spent. Sessions outlive a restart, or every upgrade would sign the operator
+    out: the file holds only digests of their IDs, which sign nobody in.
     """
 
     login_url_path: Path
     base_url: str
+    sessions_path: Path | None = None
     _nonce: str = ""
     _sessions: dict[str, float] = field(default_factory=dict[str, float])
+
+    def load_sessions(self) -> None:
+        """Take over the sessions of the previous service run."""
+        if self.sessions_path is None:
+            return
+        try:
+            saved: object = json.loads(self.sessions_path.read_text("ascii"))
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(saved, dict):
+            return
+        now = time.time()
+        for digest, expiry in cast("dict[str, object]", saved).items():
+            if isinstance(expiry, int | float) and now < expiry <= (
+                now + SESSION_MAX_AGE_S
+            ):
+                self._sessions[digest] = float(expiry)
+
+    def _save_sessions(self) -> None:
+        if self.sessions_path is None:
+            return
+        try:
+            write_private(self.sessions_path, json.dumps(self._sessions))
+        except OSError:
+            _LOG.exception(
+                "Could not save the dashboard session; it ends when the service stops"
+            )
+            # An older file could bring back a browser that has lost its place.
+            with contextlib.suppress(OSError):
+                self.sessions_path.unlink()
 
     def issue_link(self) -> str:
         """Write a fresh single-use login link and return it."""
         nonce = secrets.token_urlsafe(32)
         link = f"{self.base_url}login?nonce={nonce}"
-        write_login_url(self.login_url_path, link)
+        write_private(self.login_url_path, link)
         self._nonce = nonce
         return link
 
@@ -174,6 +205,7 @@ class LoginKeeper:
             del self._sessions[oldest]
         session = secrets.token_urlsafe(32)
         self._sessions[_digest(session)] = now + SESSION_MAX_AGE_S
+        self._save_sessions()
         try:
             self.issue_link()
         except OSError:
@@ -190,10 +222,9 @@ class LoginKeeper:
         expiry = self._sessions.get(_digest(presented))
         return expiry is not None and expiry > time.time()
 
-    def revoke(self) -> None:
-        """Forget every session and remove the login link from disk."""
+    def close(self) -> None:
+        """Remove the login link from disk: it points at a port now free."""
         self._nonce = ""
-        self._sessions.clear()
         with contextlib.suppress(FileNotFoundError):
             self.login_url_path.unlink()
 
@@ -284,26 +315,33 @@ class LoopbackGuard:
 
 
 def _locked_page(login_url_path: Path, *, status_code: int) -> HTMLResponse:
-    """Explain where the login link lives without revealing any run data."""
+    """Explain how to sign in without revealing any run data."""
     location = html.escape(str(login_url_path))
+    spent = (
+        "<p><strong>That link has already been used or has expired.</strong></p>"
+        if status_code == _HTTP_FORBIDDEN
+        else ""
+    )
     body = f"""<!doctype html>
 <html lang="en-GB">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Subagents dashboard</title>
+<title>Sign in to Subcontractor</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body class="locked">
 <main class="locked-panel">
-<h1>Subagents dashboard</h1>
-<p>This browser is not signed in. Open the login link that the service keeps in</p>
-<pre>{location}</pre>
-<p>For example: <code>xdg-open "$(cat {location})"</code></p>
-<p class="hint">Each link works once and is replaced as soon as it is used.
-Signing in lasts until the service restarts, for at most seven days.</p>
+<h1>Sign in to Subcontractor</h1>
+{spent}<p>This page opens with a link that works once. Get one in either way:</p>
+<ul>
+<li>Run this in a terminal: <code>subcontractor dashboard</code></li>
+<li>Ask the agent you work with to open the Subcontractor dashboard.</li>
+</ul>
+<p>This browser then stays signed in for 30 days.</p>
+<p class="hint">The current link is also in <code>{location}</code></p>
 </main>
 </body>
 </html>
@@ -433,6 +471,20 @@ class DashboardRoutes:
             return _unauthorised()
         return AsciiJSONResponse({**self.controller.observe(), "dashboard": self.meta})
 
+    async def models(self, request: Request) -> Response:
+        """List the models that runs may use, for choosing one."""
+        if not self.authorised(request):
+            return _unauthorised()
+        try:
+            offered = await self.controller.offered_models()
+        except Exception as exc:  # noqa: BLE001 - OpenCode unreachable or refused
+            _LOG.info("Model list unavailable: %s", type(exc).__name__)
+            return AsciiJSONResponse(
+                {"ok": False, "error": f"OpenCode did not answer: {exc}"},
+                status_code=_HTTP_BAD_GATEWAY,
+            )
+        return AsciiJSONResponse({"ok": True, "models": offered})
+
     async def run_detail(self, request: Request) -> Response:
         """Return a run's permissions, an activity window and its output tail."""
         if not self.authorised(request):
@@ -501,15 +553,18 @@ class DashboardRoutes:
         if not self.authorised(request):
             return _unauthorised()
         return StreamingResponse(
-            self.state_events(),
+            self.state_events(request.cookies.get(self.cookie_name, "")),
             media_type="text/event-stream",
             headers={"x-accel-buffering": "no"},
         )
 
-    async def state_events(self) -> AsyncIterator[str]:
-        """Yield full snapshots on change and on a fixed refresh interval."""
+    async def state_events(self, session: str) -> AsyncIterator[str]:
+        """Yield full snapshots on change and on a fixed refresh interval.
+
+        Ends with ``session``; the page then finds that it is signed out.
+        """
         yield "retry: 3000\n\n"
-        while True:
+        while self.keeper.valid(session):
             observation = self.controller.observe()
             generation = observation["service"]["state_generation"]
             payload = json.dumps(
@@ -613,6 +668,23 @@ class DashboardRoutes:
 
     async def set_run_limit(self, request: Request) -> Response:
         """Change how many runs may be active at once."""
+        return await self._change_service(
+            request, "max_concurrent_runs", self.operations.set_run_limit
+        )
+
+    async def set_default_model(self, request: Request) -> Response:
+        """Change the model of new runs that name none."""
+        return await self._change_service(
+            request, "default_model", self.operations.set_default_model
+        )
+
+    async def _change_service(
+        self,
+        request: Request,
+        name: str,
+        change: Callable[[object], Awaitable[dict[str, Any]]],
+    ) -> Response:
+        """Authorise, validate and apply one service setting."""
         if not self.authorised(request):
             return _unauthorised()
         try:
@@ -621,11 +693,9 @@ class DashboardRoutes:
             return AsciiJSONResponse(
                 {"ok": False, "error": exc.message}, status_code=exc.status_code
             )
-        result = await self.operations.set_run_limit(body.get("max_concurrent_runs"))
+        result = await change(body.get(name))
         if result.get("ok"):
-            _LOG.info(
-                "Dashboard set the run limit to %s", result["max_concurrent_runs"]
-            )
+            _LOG.info("Dashboard set %s to %s", name, result[name])
             return AsciiJSONResponse(result)
         return AsciiJSONResponse(result, status_code=_HTTP_BAD_REQUEST)
 
@@ -680,7 +750,9 @@ def build_dashboard_app(
                 "/api/runs/{run_id}/subagents", routes.set_subagents, methods=["POST"]
             ),
             Route("/api/runs/{run_id}/delete", routes.delete, methods=["POST"]),
+            Route("/api/models", routes.models, methods=["GET"]),
             Route("/api/service/limit", routes.set_run_limit, methods=["POST"]),
+            Route("/api/service/model", routes.set_default_model, methods=["POST"]),
             Route(
                 "/api/runs/{run_id}/children/{session_id}",
                 routes.child_output,
@@ -713,8 +785,8 @@ class RunningDashboard:
     _task: asyncio.Task[None]
 
     async def stop(self) -> None:
-        """Sign everyone out, then let uvicorn drain within its own timeout."""
-        self.keeper.revoke()
+        """Withdraw the login link, then let uvicorn drain within its timeout."""
+        self.keeper.close()
         self._server.should_exit = True
         await self._task
 
@@ -766,19 +838,22 @@ async def _serve(server: uvicorn.Server, sockets: list[socket.socket]) -> None:
             sock.close()
 
 
-async def start_dashboard(
+async def start_dashboard(  # noqa: PLR0913 - what one deployment is made of
     operations: RunOperations,
     *,
     port: int,
     state_dir: Path,
     version: str,
+    mcp_url: str | None = None,
+    sessions_path: Path | None = None,
 ) -> RunningDashboard:
     """Bind loopback ``port`` (0 picks a free port) and serve the dashboard.
 
     The socket is bound here rather than by uvicorn so that a busy port is an
     ordinary ``OSError`` for the caller instead of uvicorn's process exit. A
     previous run's login link is removed first: it can only point at a port
-    that someone else may now hold.
+    that someone else may now hold. Sign-ins outlast the service only with a
+    ``sessions_path``.
     """
     login_url_path = state_dir / LOGIN_URL_FILENAME
     with contextlib.suppress(FileNotFoundError):
@@ -786,10 +861,12 @@ async def start_dashboard(
     sockets = _bind_loopback(port)
     bound_port = int(sockets[0].getsockname()[1])
     url = f"http://{DASHBOARD_HOST}:{bound_port}/"
-    keeper = LoginKeeper(login_url_path, url)
+    keeper = LoginKeeper(login_url_path, url, sessions_path)
+    keeper.load_sessions()
     meta: dict[str, Any] = {
         "version": version,
         "deployment": state_dir.name,
+        "mcp_url": mcp_url,
         "home": str(Path.home()),
         "started_at": time.time(),
         "dismiss_message": DEFAULT_DISMISS_MESSAGE,

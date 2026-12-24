@@ -122,6 +122,11 @@ def test_catalogue_mode_permits_reported_models_and_known_variants() -> None:
     assert ceiling.select(f"{KIMI}#high", catalogue=CATALOGUE) == f"{KIMI}#high"
     with pytest.raises(ValueError, match="ceiling"):
         ceiling.select(SONNET, catalogue=CATALOGUE)
+    # The same holds for a variant that is saved as the default.
+    ceiling.configure(add_models=[f"{KIMI}#high"], default_model=f"{KIMI}#high")
+    assert ceiling.select(None) == f"{KIMI}#high"
+    with pytest.raises(ValueError, match="ceiling"):
+        ceiling.configure(add_models=[f"{SONNET}#high"])
     strict = ModelPolicy(None, DEEPSEEK, [DEEPSEEK, MUSE])
     with pytest.raises(ValueError, match="not allowed"):
         strict.select(KIMI, catalogue=CATALOGUE)
