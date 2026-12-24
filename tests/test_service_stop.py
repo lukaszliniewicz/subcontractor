@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from pathlib import Path
 
+
 # The service needs about 3.5 s: 3 s for the stream, the rest to clean up.
 _STOP_LIMIT_S = 20
 
@@ -41,7 +42,8 @@ async def _service(port: int, home: Path) -> AsyncGenerator[asyncio.subprocess.P
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "subcontractor.server",
+        "subcontractor",
+        "serve",
         *("--transport", "streamable-http", "--port", str(port)),
         cwd=home,
         env=env,

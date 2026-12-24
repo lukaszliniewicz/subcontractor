@@ -11,7 +11,7 @@ import pytest
 from mcp import Client
 from mcp.types import CallToolResult, TextContent
 
-from subcontractor import wait_for_run
+from subcontractor import service_client, wait_for_run
 
 
 def _result(status: str, cursor: int) -> CallToolResult:
@@ -96,7 +96,7 @@ async def test_waiter_reports_service_shutdown_without_retrying() -> None:
 def test_waiter_rejects_a_non_snapshot_payload() -> None:
     response = CallToolResult(content=[TextContent(type="text", text="[]")])
     with pytest.raises(TypeError, match="did not return a JSON object"):
-        wait_for_run._snapshot_payload(response)
+        service_client.tool_payload(response)
 
 
 @pytest.mark.asyncio

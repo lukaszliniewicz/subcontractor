@@ -382,3 +382,38 @@ def test_catalogue_settle_must_be_finite() -> None:
     """A non-finite settle window would poll forever."""
     with pytest.raises(ValueError, match="catalogue_settle_s"):
         OpenCodeController("opencode", DEEPSEEK, catalogue_settle_s=math.inf)
+
+
+@pytest.mark.asyncio
+async def test_a_model_may_still_be_loading_just_after_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenCode answers before its lists are complete, which is not a refusal."""
+    late = [*NATIVE_MODELS, {**NATIVE_MODELS[0], "providerID": "late", "id": "model"}]
+    controller, calls = _warming_controller(
+        monkeypatch, [NATIVE_MODELS, NATIVE_MODELS, late], model_access="catalogue"
+    )
+    controller._backend_started_at = time.time()
+    assert await controller.select_model("late/model") == "late/model"
+    assert len(calls) == 3
+    # Later, a model that is not there does not exist.
+    controller._backend_started_at = time.time() - 60
+    with pytest.raises(ValueError, match="not reported"):
+        await controller.select_model("late/other")
+
+
+@pytest.mark.asyncio
+async def test_mcp_servers_may_still_be_connecting_just_after_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same holds for the servers a profile names."""
+
+    def listed(state: str) -> list[dict[str, Any]]:
+        return [{"name": "tracker", "status": {"status": state}}]
+
+    controller, calls = _warming_controller(
+        monkeypatch, [[], listed("connecting"), listed("connected")]
+    )
+    controller._backend_started_at = time.time()
+    assert await controller.mcp_servers(["tracker"]) == {"tracker": "connected"}
+    assert len(calls) == 3

@@ -9,17 +9,16 @@ import math
 import os
 import sys
 from time import monotonic
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from mcp import Client
-from mcp.types import TextContent
+
+from subcontractor.service_client import DEFAULT_PORT, service_url, tool_payload
 
 if TYPE_CHECKING:
     from typing import Any
 
-    from mcp.types import CallToolResult
 
-DEFAULT_URL = "http://127.0.0.1:8090/mcp"
 DEFAULT_WAIT_S = 42.0
 DEFAULT_STALL_S = 5400.0
 REQUEST_GRACE_S = 8.0
@@ -47,21 +46,6 @@ def _seconds(value: str) -> float:
         message = "expected a positive number of seconds"
         raise argparse.ArgumentTypeError(message)
     return number
-
-
-def _snapshot_payload(response: CallToolResult) -> dict[str, Any]:
-    text = next(
-        (entry.text for entry in response.content if isinstance(entry, TextContent)),
-        None,
-    )
-    if text is None or response.is_error:
-        message = text or "wait_agent returned no text result"
-        raise RuntimeError(message)
-    payload = json.loads(text)
-    if not isinstance(payload, dict):
-        message = "wait_agent did not return a JSON object"
-        raise TypeError(message)
-    return cast("dict[str, Any]", payload)
 
 
 def _exit_code(snapshot: dict[str, Any]) -> int | None:
@@ -93,7 +77,7 @@ async def _wait(
             arguments,
             read_timeout_seconds=wait_s + REQUEST_GRACE_S,
         )
-        snapshot = _snapshot_payload(response)
+        snapshot = tool_payload(response)
         status = snapshot.get("status")
         next_cursor = snapshot.get("cursor", cursor)
         if not isinstance(next_cursor, int) or next_cursor < cursor:
@@ -157,18 +141,25 @@ async def _run(
         )
 
 
-def main() -> int:
-    """Print one JSON result on completion, intervention, stall or client failure."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run_id", help="Existing run ID returned by run_agent")
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Describe the waiter's command line."""
+    parser.description = (
+        "Wait for a run and print one JSON result. Exit codes: 0 completed; 1 failed, "
+        "cancelled or interrupted; 2 needs a permission, an answer or a look; 3 timed "
+        "out or stalled; 4 client error; 5 completed but flagged."
+    )
+    parser.add_argument("run_id", help="existing run ID returned by run_agent")
     parser.add_argument(
-        "--url", default=os.getenv("OPENCODE_SUBAGENTS_URL", DEFAULT_URL)
+        "--url", default=os.getenv("OPENCODE_SUBAGENTS_URL", service_url(DEFAULT_PORT))
     )
     parser.add_argument("--wait-s", type=_seconds, default=DEFAULT_WAIT_S)
     parser.add_argument("--stall", type=_seconds, default=DEFAULT_STALL_S)
     parser.add_argument("--timeout", type=_seconds)
-    parser.add_argument("--output", action="store_true", help="Include retained output")
-    args = parser.parse_args()
+    parser.add_argument("--output", action="store_true", help="include retained output")
+
+
+def run(args: argparse.Namespace) -> int:
+    """Print one JSON result on completion, intervention, stall or client failure."""
     try:
         code, result = asyncio.run(
             _run(
@@ -203,7 +194,3 @@ def main() -> int:
         result.pop("output_text", None)
     sys.stdout.write(f"{json.dumps(result)}\n")
     return code
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

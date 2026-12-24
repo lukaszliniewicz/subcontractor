@@ -30,7 +30,8 @@ async def _launch(
     return await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
-        "subcontractor.server",
+        "subcontractor",
+        "serve",
         "--transport",
         "streamable-http",
         "--host",

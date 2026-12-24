@@ -333,9 +333,9 @@ def test_service_start_refreshes_unless_mutations_are_off(
     monkeypatch.setattr(server, "PROFILE_STORE", store)
     monkeypatch.setattr(server.mcp, "run", run)
     monkeypatch.setattr(server, "PROFILE_MUTATIONS_ENABLED", False)
-    server.main(["--transport", "stdio"])
+    server.serve("stdio")
     monkeypatch.setattr(server, "PROFILE_MUTATIONS_ENABLED", True)
-    server.main(["--transport", "stdio"])
+    server.serve("stdio")
     assert started == [1, 2]
 
 
@@ -353,7 +353,7 @@ def test_service_starts_although_profiles_cannot_be_read(
 
     monkeypatch.setattr(server, "PROFILE_STORE", store)
     monkeypatch.setattr(server.mcp, "run", run)
-    server.main(["--transport", "stdio"])
+    server.serve("stdio")
     assert started == [True]
 
 

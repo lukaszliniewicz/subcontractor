@@ -397,7 +397,7 @@ def test_state_db_refuses_second_writer_process(tmp_path: Path) -> None:
         timeout=5,
     )
     assert result.returncode != 0
-    assert "already owned by another process" in result.stderr
+    assert "another Subcontractor service already uses" in result.stderr
 
 
 @pytest.mark.asyncio

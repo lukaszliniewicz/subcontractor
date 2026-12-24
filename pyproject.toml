@@ -13,6 +13,9 @@ dependencies = [
     "uvicorn>=0.52,<1",
 ]
 
+[project.scripts]
+subcontractor = "subcontractor.cli:main"
+
 [project.urls]
 Repository = "https://github.com/lukaszliniewicz/subcontractor"
 Issues = "https://github.com/lukaszliniewicz/subcontractor/issues"

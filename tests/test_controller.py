@@ -179,3 +179,17 @@ async def test_backend_startup_gives_way_to_shutdown(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="shutting down"):
         await starting
     assert time.monotonic() - started < 10
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_repeats_what_opencode_said(tmp_path: Path) -> None:
+    """An exit code alone tells nobody what to fix; a password is not repeated."""
+    binary = tmp_path / "opencode"
+    binary.write_text("#!/bin/sh\necho 'Error: config is invalid'\nexit 1\n")
+    binary.chmod(0o755)
+    controller = OpenCodeController(str(binary), "provider/model")
+    with pytest.raises(RuntimeError, match="code 1: Error: config is invalid"):
+        await controller._ensure_server()
+    missing = OpenCodeController(str(tmp_path / "nothing"), "provider/model")
+    with pytest.raises(RuntimeError, match=r"https://opencode\.ai"):
+        await missing._ensure_server()

@@ -30,6 +30,10 @@ def _sqlite_utc_cutoff(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
+class StateInUseError(RuntimeError):
+    """Another process already writes to this run-state database."""
+
+
 def _check_private_lockfile(fd: int, lock_path: Path) -> None:
     """Reject symlinks and permissive lockfile modes without chmod side effects."""
     info = os.fstat(fd)
@@ -52,8 +56,14 @@ def _own_state_database(path: Path) -> None:
             try:
                 fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                message = f"run-state database already owned by another process: {path}"
-                raise RuntimeError(message) from exc
+                message = (
+                    "another Subcontractor service already uses the run-state "
+                    f"database {path}. Connect this client to that service over "
+                    "HTTP (http://127.0.0.1:8090/mcp unless it was given another "
+                    "port), or give this one a database of its own with "
+                    "OPENCODE_SUBAGENTS_STATE_PATH"
+                )
+                raise StateInUseError(message) from exc
             _OWNED_LOCKS[key] = fd  # Keep lock held for this process lifetime.
         except BaseException:
             os.close(fd)

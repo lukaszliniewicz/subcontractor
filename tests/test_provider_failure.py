@@ -215,7 +215,7 @@ def test_only_transient_provider_errors_are_retryable(
 
 MODEL = "azure-foundry/deepseek-v4.1-flash-1017"
 FALLBACK = "opencode-go/deepseek-v4.1-flash"
-RATE_LIMIT_MS = 300
+RATE_LIMIT_MS = 600
 
 
 def _rate_limit(retry_after_ms: int | None = RATE_LIMIT_MS) -> dict[str, Any]:

@@ -1741,7 +1741,7 @@ def test_dashboard_port_reads_the_environment(
     raw: str | None,
     expected: int | None,
 ) -> None:
-    """Only a real TCP port enables the dashboard; the rest logs and stays off."""
+    """A TCP port enables the dashboard, 0 turns it off, and nonsense is logged."""
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
@@ -1755,7 +1755,7 @@ def test_dashboard_port_reads_the_environment(
     with caplog.at_level(logging.ERROR):
         assert server._dashboard_port() == expected
     errors = [record for record in caplog.records if record.levelno == logging.ERROR]
-    invalid = expected is None and raw is not None and bool(raw.strip())
+    invalid = raw in {"70000", "abc"}
     if invalid:
         assert errors
         assert "OPENCODE_SUBAGENTS_DASHBOARD_PORT" in errors[0].getMessage()

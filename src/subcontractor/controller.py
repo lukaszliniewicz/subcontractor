@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
@@ -57,6 +58,7 @@ from subcontractor.observability import (
     RunObservation,
     ServiceObservation,
 )
+from subcontractor.opencode_binary import INSTALL_HINT, last_words
 from subcontractor.quota import (
     QuotaUnavailableError,
     QuotaWindow,
@@ -67,6 +69,8 @@ from subcontractor.state_store import RunStore
 from subcontractor.usage import Sums, UsageLedger, parse_session_usage, run_sums
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from subcontractor.profile_uses import ProfileUse
 
 Delivery = Literal["steer", "queue", "interrupt"]
@@ -226,6 +230,12 @@ _CHILD_PERMISSION_TTL_S = 1.5
 # provider by provider: empty, then some providers, then all, over about two
 # seconds. Re-read until every provider on the curated list is present.
 _CATALOGUE_SETTLE_POLL_S = 0.25
+# OpenCode answers before it has loaded its models and MCP servers. For this
+# long after its start, something missing from its lists is asked for again.
+_BACKEND_SETTLE_S = 8.0
+_MAX_FREE_MODELS_NAMED = 3
+# How much of OpenCode's output explains a start that failed.
+_STARTUP_OUTPUT_LINES = 5
 # An incomplete catalogue is reused only briefly, so a disconnected provider
 # does not make every permission check wait for the settle deadline.
 _CATALOGUE_INCOMPLETE_TTL_S = 5.0
@@ -523,9 +533,12 @@ class _TurnError:
     @property
     def switchable(self) -> bool:
         """Whether another model may succeed where waiting will not."""
-        return self.quota_spent or self._mentions(
-            _ROUTE_TYPE_MARKERS, _ROUTE_TEXT_MARKERS
-        )
+        return self.quota_spent or self.unroutable
+
+    @property
+    def unroutable(self) -> bool:
+        """Whether no connected provider can take requests for this model."""
+        return self._mentions(_ROUTE_TYPE_MARKERS, _ROUTE_TEXT_MARKERS)
 
     @property
     def transient(self) -> bool:
@@ -587,10 +600,12 @@ def _latest_turn_error(messages: list[dict[str, Any]]) -> _TurnError | None:
     return _TurnError(error, identity, created_s)
 
 
-def _turn_failure(messages: list[dict[str, Any]]) -> str | None:
+def _turn_failure(
+    messages: list[dict[str, Any]], free_models: Iterable[str] = ()
+) -> str | None:
     """Describe the provider error recorded on the latest failed turn.
 
-    The raw provider ``response`` body is deliberately not copied: it can
+    ``free_models`` are named as a way on when the model cannot be used. The raw provider ``response`` body is deliberately not copied: it can
     carry account URLs and identifiers.
     """
     failure = _latest_turn_error(messages)
@@ -613,10 +628,21 @@ def _turn_failure(messages: list[dict[str, Any]]) -> str | None:
             time.gmtime(math.ceil(failure.created_s + failure.retry_after_s)),
         )
         parts.append(f"Provider allows a retry after {retry_at}.")
-    parts.append(
-        "To continue now, pick another model (find_models), call "
-        "switch_agent_model and resend with message_agent; or wait and resend."
-    )
+    if failure.unroutable:
+        # Waiting does not connect a provider.
+        free = sorted(free_models)[:_MAX_FREE_MODELS_NAMED]
+        parts.append(
+            "To continue, pick another model"
+            + (f" (free ones: {', '.join(free)})" if free else " (find_models)")
+            + ", call switch_agent_model and resend with message_agent. If it is "
+            "the default model that cannot be used, change it with "
+            "configure_models(default_model=...)."
+        )
+    else:
+        parts.append(
+            "To continue now, pick another model (find_models), call "
+            "switch_agent_model and resend with message_agent; or wait and resend."
+        )
     return " ".join(parts)
 
 
@@ -2800,21 +2826,25 @@ class OpenCodeController:
             environment, applied = _backend_environment(
                 self._backend_config(compaction), self._database_setting_in_use
             )
-            self._process = await asyncio.create_subprocess_exec(
-                self.binary,
-                "serve",
-                "--hostname",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=environment,
-                # Its own process group, so stopping it also stops the shells
-                # and tools its agents started.
-                start_new_session=True,
-            )
+            try:
+                self._process = await asyncio.create_subprocess_exec(
+                    self.binary,
+                    "serve",
+                    "--hostname",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=environment,
+                    # Its own process group, so stopping it also stops the shells
+                    # and tools its agents started.
+                    start_new_session=True,
+                )
+            except (FileNotFoundError, PermissionError) as exc:
+                message = f"OpenCode cannot be run ({self.binary}). {INSTALL_HINT}."
+                raise RuntimeError(message) from exc
             process = self._process
             self._backend_started_at = time.time()
             self._backend_compaction_model = compaction
@@ -2828,6 +2858,7 @@ class OpenCodeController:
                 )
             assert process.stdout is not None
             password: str | None = None
+            printed: deque[str] = deque(maxlen=_STARTUP_OUTPUT_LINES)
             deadline = time.monotonic() + self.startup_timeout_s
             last_error = "server did not print its password"
             while time.monotonic() < deadline:
@@ -2849,13 +2880,18 @@ class OpenCodeController:
                 if not raw:
                     await asyncio.sleep(0.05)
                     continue
-                match = _PASSWORD_RE.search(raw.decode("utf-8", "replace"))
+                line = raw.decode("utf-8", "replace")
+                match = _PASSWORD_RE.search(line)
                 if match:
                     password = match.group(1)
                     break
+                printed.append(line)
             if password is None:
+                if process.returncode is not None:
+                    printed.extend(await self._remaining_output(process.stdout))
                 await self._stop_server()
-                raise RuntimeError(last_error)
+                reason = last_words(list(printed))
+                raise RuntimeError(f"{last_error}: {reason}" if reason else last_error)
             self._password = password
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
@@ -2884,6 +2920,17 @@ class OpenCodeController:
 
             await self._stop_server()
             raise RuntimeError(last_error)
+
+    @staticmethod
+    async def _remaining_output(stream: asyncio.StreamReader) -> list[str]:
+        """Read what a server that has just exited still had to say."""
+        try:
+            async with asyncio.timeout(1):
+                raw = await stream.read(65536)
+        except (TimeoutError, OSError):
+            return []
+        text = raw.decode("utf-8", "replace")
+        return [] if _PASSWORD_RE.search(text) else text.splitlines()
 
     @staticmethod
     async def _drain(stream: asyncio.StreamReader) -> None:
@@ -4454,7 +4501,10 @@ class OpenCodeController:
             if next_phase != "failed":
                 error = None
             elif outcome == "failed":
-                error = _turn_failure(messages) or "session outcome: failed"
+                error = (
+                    _turn_failure(messages, self._free_models)
+                    or "session outcome: failed"
+                )
                 if run.retry_history:
                     error += (
                         " Automatic recovery: " + "; ".join(run.retry_history) + "."
@@ -6577,12 +6627,26 @@ class OpenCodeController:
         catalogue = None
         if self.model_policy.needs_catalogue(candidate):
             try:
-                catalogue = await self.model_catalogue()
+                catalogue = await self._catalogue_with(candidate)
             except (httpx.HTTPError, RuntimeError, OSError, ValueError) as exc:
                 logging.getLogger(__name__).warning(
                     "model catalogue unavailable: %s", exc
                 )
         return self.model_policy.select(candidate, catalogue=catalogue)
+
+    def _backend_settling(self) -> bool:
+        """Whether OpenCode started so recently that its lists may be incomplete."""
+        return time.time() < self._backend_started_at + _BACKEND_SETTLE_S
+
+    async def _catalogue_with(self, model: str) -> dict[str, frozenset[str]]:
+        """OpenCode's models; just after its start, wait for ``model`` to appear."""
+        base = model.partition("#")[0]
+        while True:
+            catalogue = await self.model_catalogue()
+            if base in catalogue or not self._backend_settling():
+                return catalogue
+            await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
+            self._catalogue_expires_at = 0.0
 
     async def available_models(self, *, detail: bool = False) -> list[dict[str, Any]]:
         """Describe connected providers' models without connection details."""
@@ -6715,8 +6779,21 @@ class OpenCodeController:
         items = _as_list(_as_dict(response.json()).get("data"))
         return [_as_dict(item) for item in items if isinstance(item, dict)]
 
-    async def mcp_servers(self) -> dict[str, str]:
-        """Names of the MCP servers OpenCode is configured with, and their state."""
+    async def mcp_servers(self, wanted: Iterable[str] = ()) -> dict[str, str]:
+        """Names of the MCP servers OpenCode is configured with, and their state.
+
+        Just after OpenCode's start, wait for the ``wanted`` ones to connect.
+        """
+        while True:
+            servers = await self._read_mcp_servers()
+            if (
+                all(servers.get(name) == "connected" for name in wanted)
+                or not self._backend_settling()
+            ):
+                return servers
+            await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
+
+    async def _read_mcp_servers(self) -> dict[str, str]:
         response = await self._request("GET", "/api/mcp")
         servers: dict[str, str] = {}
         for item in _as_list(_as_dict(response.json()).get("data")):

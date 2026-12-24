@@ -14,6 +14,34 @@ issues and pull requests are welcome, but I can't promise support or a stable
 interface. Settings still carry the `OPENCODE_SUBAGENTS_` prefix from the
 project's first name.
 
+## Install
+
+You need Linux with [uv](https://docs.astral.sh/uv/) and
+[OpenCode 2](https://opencode.ai/docs). Then:
+
+```bash
+uv tool install git+https://github.com/lukaszliniewicz/subcontractor
+subcontractor setup
+```
+
+`setup` installs a background service for your user, makes sure the default model
+can be used (without a sign-in it picks one of OpenCode's free models), sends a
+short test prompt and prints the line that connects your client. Run it again after
+an upgrade (`uv tool upgrade subcontractor`), or with `--model provider/model` to
+change the default model.
+
+- `subcontractor dashboard` opens the dashboard, signed in.
+- `subcontractor doctor` says what is wrong, if anything.
+- `subcontractor uninstall` removes the service and keeps your saved runs.
+- `subcontractor serve` runs the server in the terminal instead. Use it where there
+  are no systemd user services, then run `subcontractor setup` beside it to check
+  it. A single client can also start its own server with
+  `subcontractor serve --transport stdio`; a second one would be refused, because
+  one process owns the saved runs.
+
+I use it on Linux. The tests also pass on macOS, where I have not tried it for
+real; Windows is not supported.
+
 ## Tools
 
 | Tool | Purpose |
@@ -42,8 +70,7 @@ project's first name.
 | `configure_service` | Read or change service settings: how many runs may be active at once, which model writes compaction summaries, whether models of Codex are offered, and others |
 | `open_dashboard` | Return a single-use link that signs a browser on this machine into the dashboard |
 
-The MCP endpoint supports `stdio` and `streamable-http`. By default it runs on
-stdio. Use OpenCode v2 with the experimental job-list API, verified on 2.3.2.
+The MCP endpoint supports `streamable-http` and `stdio`. Use OpenCode v2 with the experimental job-list API, verified on 2.3.2.
 The initial preferred model is
 `opencode-go/deepseek-v4.1-flash`, with
 `opencode-go/muse-spark-1.3-contributor` as the first configured fallback.
@@ -163,7 +190,7 @@ Run this command as a background job in a host that can notify you when it
 exits:
 
 ```sh
-uv run python wait_for_run.py run_123 --stall 5400 --timeout 14400
+subcontractor wait run_123 --stall 5400 --timeout 14400
 ```
 
 It connects to the MCP HTTP endpoint and prints one JSON result. It prefers
@@ -223,7 +250,7 @@ to do:
   [Frozen streams and failed compactions](#frozen-streams-and-failed-compactions)).
 
 The snapshot also counts the root session's `compactions`, the dashboard
-shows flags on the run, and `wait_for_run.py` exits with `5`.
+shows flags on the run, and `subcontractor wait` exits with `5`.
 
 ## Durable runs and restart semantics
 
@@ -449,7 +476,7 @@ version 0.179.0.
 | `OPENCODE_SUBAGENTS_SEARCH_LIMIT` | `50` | Default path discovery limit |
 | `OPENCODE_SUBAGENTS_SEARCH_MAX_ENTRIES` | `20000` | Maximum directory entries examined per search |
 | `OPENCODE_SUBAGENTS_SEARCH_MAX_DURATION_S` | `3.0` | Best-effort wall-clock filesystem traversal budget (seconds) |
-| `OPENCODE_SUBAGENTS_DASHBOARD_PORT` | unset (off) | Loopback port for the operator dashboard; see below |
+| `OPENCODE_SUBAGENTS_DASHBOARD_PORT` | `8095` with `serve`, off with stdio | Loopback port for the operator dashboard, `0` for none; see below |
 
 The default wait is capped to protect clients with short custom-tool timeouts. Startup work is subtracted from the requested wait window, although HTTP calls and final status polling can still incur some additional latency.
 
@@ -587,7 +614,8 @@ are no extra requests, and nothing is read from OpenCode's database.
   session read by an OpenCode that reports no token figures counts as
   unavailable, not zero.
 
-Enable it by setting `OPENCODE_SUBAGENTS_DASHBOARD_PORT` (for example `8095`). It listens on its own port, never on the MCP
+It is on by default at port 8095 (`--dashboard-port`, or
+`OPENCODE_SUBAGENTS_DASHBOARD_PORT`; `0` turns it off). It listens on its own port, never on the MCP
 port that tunnels and clients use, on both loopback addresses (`127.0.0.1` and,
 where available, `::1`), and is served only as `http://subagents.localhost:PORT/`
 so that its cookie is not sent to other local web servers; `127.0.0.1:PORT` and
@@ -596,8 +624,9 @@ dashboards of two deployments do not sign each other out. If the port is
 invalid or either loopback address is already taken, the MCP server logs the
 error and carries on without the dashboard.
 
-The quickest way in is to ask the agent you work with to open the dashboard:
-the `open_dashboard` tool returns a fresh single-use login link to click. The
+The quickest way in is `subcontractor dashboard`, or to ask the agent you work
+with to open the dashboard: the `open_dashboard` tool returns a fresh single-use
+login link to click. The
 service also writes the current link to `dashboard.url` beside the run-state
 database (by default `~/.local/state/opencode-subagents/dashboard.url`).
 Paste it into the browser, or:
@@ -647,12 +676,12 @@ uv run ruff check .
 uv run ruff format --check .
 uv run basedpyright
 uv run pytest -q
-npx --yes @biomejs/biome@2.6.5 ci dashboard_static
+npx --yes @biomejs/biome@2.6.5 ci src/subcontractor/dashboard_static
 uv export --locked --no-dev --format requirements-txt -o /tmp/subagents-runtime.txt
 uv run pip-audit -r /tmp/subagents-runtime.txt --disable-pip --progress-spinner off
 ```
 
-Run locally with `uv run python server.py --transport stdio` or `uv run python server.py --transport streamable-http --host 127.0.0.1 --port 8090`. The supported minimum is Python 3.12; CI checks Python 3.12, 3.13, 3.14 and 3.15 for formatting, lint, strict typing, tests and dependency auditing. Python 3.15.2 has also passed isolated native OpenCode integration tests. CI pins uv 0.13.7 so that its Python 3.15 installation uses a stable build rather than an older beta.
+Run a checkout with `uv run subcontractor serve`. The supported minimum is Python 3.12; CI checks Python 3.12, 3.13, 3.14 and 3.15 for formatting, lint, strict typing, tests and dependency auditing. Python 3.15.2 has also passed isolated native OpenCode integration tests. CI pins uv 0.13.7 so that its Python 3.15 installation uses a stable build rather than an older beta.
 
 If the service runs from a checkout, give it its own installed environment
 and keep test and development syncs apart from it, for example by setting

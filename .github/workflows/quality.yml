@@ -35,6 +35,18 @@ jobs:
       - run: uv export --locked --no-dev --format requirements-txt -o /tmp/subcontractor-runtime.txt
       - run: uv run --no-sync pip-audit -r /tmp/subcontractor-runtime.txt --disable-pip --progress-spinner off
 
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.7"
+          enable-cache: true
+      - run: uv sync --locked --group dev --python 3.14
+      - run: uv run --no-sync pytest -q
+
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -96,6 +96,9 @@ async def test_doctor_reports_retained_failure_separately_from_api_health(
     monkeypatch.setattr(controller, "health", probe)
     jobs_api = AsyncMock(return_value=False)
     monkeypatch.setattr(controller, "background_job_api_available", jobs_api)
+    offered = AsyncMock(return_value={"opencode/gratis": frozenset()})
+    monkeypatch.setattr(controller, "model_catalogue", offered)
+    controller._free_models = frozenset({"opencode/gratis"})
     monkeypatch.setattr(service, "controller", controller)
     process = Mock(returncode=0, communicate=AsyncMock(return_value=(b"2.3\n", b"")))
     monkeypatch.setattr(
@@ -103,7 +106,12 @@ async def test_doctor_reports_retained_failure_separately_from_api_health(
     )
 
     result = json.loads(await service.doctor())
+    assert result["ok"] is True
     assert result["api_ok"] is True
+    assert result["model_available"] is False
+    [problem] = result["problems"]
+    assert controller.model_policy.default in problem
+    assert "opencode/gratis" in problem
     assert result["background_jobs_api"] is False
     [failure] = result["recent_failed_runs"]
     assert failure["run_id"] == "run_failed"
