@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from subcontractor import __version__
 from subcontractor.opencode_binary import find_opencode
 from subcontractor.quota import FREE_PROVIDER
 from subcontractor.service_client import (
@@ -408,6 +409,14 @@ def _say_how_to_connect(options: Options, say: Callable[[str], None]) -> None:
         say(f"Open the dashboard:  subcontractor dashboard{port}")
 
 
+async def _is_current(url: str, options: Options) -> bool:
+    """Whether the installed service already runs this version, as asked."""
+    if installed_ports() != (options.port, options.dashboard_port):
+        return False
+    report = await call(url, "doctor")
+    return report.get("server_version") == __version__
+
+
 async def set_up(options: Options, say: Callable[[str], None]) -> None:
     """Install and start the service unless one runs, then check it."""
     url = service_url(options.port)
@@ -415,6 +424,9 @@ async def set_up(options: Options, say: Callable[[str], None]) -> None:
     installed = installed_ports()
     if running and installed is None:
         say(f"Service: already running on port {options.port}, left as it is")
+    elif running and options.model and await _is_current(url, options):
+        # Another model needs no restart, which active runs would forbid.
+        say(f"Service: running on port {options.port}")
     elif not running and port_in_use(options.port):
         message = (
             f"another program uses port {options.port}. Choose one with --port, "
@@ -450,3 +462,8 @@ def remove(say: Callable[[str], None]) -> None:
     _change_service("daemon-reload")
     say(f"Service: stopped and removed ({UNIT_NAME})")
     say("Saved runs and settings are still in ~/.local/state/opencode-subagents")
+    say("")
+    say("To remove the rest:")
+    say("  Program       uv tool uninstall subcontractor")
+    say("  Claude Code   claude mcp remove --scope user subcontractor")
+    say("  Codex         codex mcp remove subcontractor")

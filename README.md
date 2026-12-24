@@ -35,7 +35,7 @@ subcontractor setup
 
 Setup installs a background service for your user, makes sure that a model can be
 used, and tries it with one short prompt. You don't need an account: without one, it
-picks a [free model](#models-and-your-data).
+picks a [free model](#models-and-your-data), which has a daily limit.
 
 **2. Connect your agent.** Setup prints the line for this. For Claude Code:
 
@@ -73,8 +73,9 @@ You talk to your own agent as usual, and it deals with the rest:
 
 > What are my runs doing? Did any of them get stuck?
 
-A run is given to an agent called `plan`, which looks and reports, or `build`, which
-changes files. Each run has a state:
+A run is given to an agent called `plan`, which is meant to look and report, or
+`build`, which changes files. To stop a run, ask your agent or press *Cancel run* on the
+dashboard. Each run has a state:
 
 | State | Meaning |
 | --- | --- |
@@ -99,18 +100,21 @@ accept a change.
 | --- | --- |
 | `subcontractor dashboard` | Open the dashboard, signed in |
 | `subcontractor doctor` | Say what is wrong, if anything |
-| `subcontractor setup --model provider/model` | Change the default model |
-| `subcontractor uninstall` | Remove the service; your saved runs stay |
+| `subcontractor setup --model provider/model` | Change the default model; `opencode models` lists them |
+| `subcontractor uninstall` | Remove the service, keep your saved runs, and say how to remove the rest |
 
 To upgrade, run `uv tool upgrade subcontractor` and then `subcontractor setup`.
+
+The service starts when you log in and stops when you log out. To keep it running all
+the time, for example on a server, run `loginctl enable-linger` once.
 
 ## Models and your data
 
 Whatever an agent reads is sent to the provider of its model. The free models differ
-in what they do with it: the two that setup prefers keep nothing, according to
-OpenCode's documentation, while others may keep your text or train on it. See
-[Free models and your data](docs/models.md#free-models-and-your-data) before you use
-them for anything confidential.
+in what they do with it. The two that setup prefers, DeepSeek V4.1 Flash Free and Hy4
+flash Free, keep nothing, according to OpenCode's documentation. Others may keep your
+text or train on it. See [Free models and your data](docs/models.md#free-models-and-your-data)
+before you use them for anything confidential.
 
 To use other models, sign in to their provider with `opencode auth login`, then
 choose the default in the dashboard's settings. Your agent can also name a model for

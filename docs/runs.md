@@ -46,87 +46,67 @@ field is a live test of a provider's quota.
 
 ## Background work
 
-An idle agent turn can still have
-OpenCode jobs running or completion notices waiting to be handed off. The run
-stays `running` while those jobs or notices remain, with a
-`background_jobs_pending` count after inspection. This keeps its concurrency
-slot and profile reservation, including for a deliberately long-lived shell.
-If the job API cannot be verified, the service withholds a new terminal
-outcome; `doctor.background_jobs_api` reports whether it can read that API.
-Non-live snapshots and cancellation results still report
-`workspace_quiescence: "unverified"`. Processes detached outside OpenCode's
-records may still use the worktree; verify separately before removing it.
+An agent's turn can end while commands it started in the background still go on. The run
+then stays `running`, with their number in `background_jobs_pending`, until they have
+ended and their results are handed over. If OpenCode cannot say whether there are any,
+the run does not count as finished either (`doctor` shows this as
+`background_jobs_api`).
+
+Programs that detach themselves from OpenCode are not seen. That is what
+`workspace_quiescence: "unverified"` in a result means: look for yourself before you
+remove a worktree.
 
 ## Waiting for a result
 
-An OpenCode run continues after its MCP request returns. If the calling model
-has independent work, launch with `run_agent(wait_s=0)`, save the run ID, and
-check it at the next point where its answer matters. Don't ask a model for
-status every few seconds. Each tool result can trigger a new model decision
-over the conversation, even when cached input lowers the token cost. The
-server's own checks of OpenCode do not make those model calls.
+A run continues after the call that started it has returned. How to wait for it depends
+on what else there is to do. Every tool result makes the calling model think again about
+the whole conversation, so asking for the state every few seconds is the one thing to
+avoid.
 
-If you need a result shortly, use one wait with a budget within the client's
-tool-call timeout, leaving room for network and framework overhead. The
-default server budget is 42 seconds; a client with a 30-second
-tool deadline might use `wait_agent(run_id, wait_s=20, until="attention")`.
-This waits for an outcome or decision, such as a permission request, agent
-question, failure, or completion. It returns `wait_reason="deadline"` with
-the latest snapshot if nothing needs attention. While the service monitor
-is running, this mode follows its observations without starting additional
-native polls. Clients that support longer tool calls can request a longer
-attention wait, up to 600 seconds by default
-(`OPENCODE_SUBAGENTS_MAX_ATTENTION_WAIT_S`). The compatibility default,
-`until="activity"`, also wakes for new progress and is capped at 50 seconds
-by default. `doctor` reports the configured limits. A zero-second attention
-wait reads the cached snapshot; a zero-second activity wait requests a
-refresh. The monitor usually observes changes on its next sweep (every
-10 seconds by default, plus any sweep delays), so a very short cached wait
-may miss a just-completed turn.
+- **Something else to do.** Start with `run_agent(wait_s=0)`, keep the run ID, and look
+  at the run when its answer matters.
+- **The result is needed soon.** `wait_agent(run_id, until="attention")` returns when
+  there is an outcome or a decision to make: a result, a failure, a question or a
+  permission request. If nothing happened, it returns the latest state with
+  `wait_reason="deadline"`.
+- **A long task.** If your client can run a shell command in the background and tell the
+  model when it ends, wait with [the command below](#waiting-in-the-background).
 
-Use `run_agent(..., until="attention")` when you also want to wait for an
-outcome on launch. The wait budget is not a hard upper bound on launch:
-the initial OpenCode dispatch can outlast it when opening a working
-directory. A tool timeout is not a run timeout. Keep the run ID and last
-cursor, then resume waiting on that run. If launch timed out before returning
-its ID, check the saved inventory before resending.
+`wait_s` has to be shorter than the time your client allows for a tool call. Without it,
+a call waits 42 seconds. With `until="attention"` it may wait up to 600 seconds
+(`OPENCODE_SUBAGENTS_MAX_ATTENTION_WAIT_S`); the default, `until="activity"`, also
+returns on progress and is limited to 50.
 
-For a long task, prefer a single background wait when your host can notify you
-on shell-job completion. That lets the host wake the model for a result or a
-request for input. If the host supports neither a long tool call nor a
-background-job notification, defer to a useful later checkpoint rather than
-chaining short waits. Check progress immediately only when a human is
-watching or when you're investigating a specific suspected stall.
+A call that times out does not stop the run. Wait again with the same ID and cursor
+instead of starting another run. If the call that starts a run times out before you have
+an ID, look at `list_runs` first.
 
-Run this command as a background job in a host that can notify you when it
-exits:
+### Waiting in the background
 
 ```sh
 subcontractor wait run_123 --stall 5400 --timeout 14400
 ```
 
-It connects to the MCP HTTP endpoint and prints one JSON result. It prefers
-attention waits and also works with earlier servers using activity waits.
-Run it from the calling host or parent session: running it inside the very
-OpenCode run it is waiting for would keep that run alive.
-Set `--url` for a different endpoint,
-`--wait-s` to match the connection's request budget, or `--output` to include
-the retained output in that final result. Exit codes: `0` completed;
-`1` failed, cancelled or interrupted; `2` requires attention
-(permission, input or unconfirmed
-cancellation); `3` the waiter timed out or saw no progress for `--stall`
-seconds; `4` client or protocol error; `5` completed but flagged (see
-below); `130` interrupted locally. A stall
-is a lack of observable progress, and stopping the waiter does not stop
-the run.
+This prints one JSON result when the run is done or needs attention. `--output` adds
+what the agent wrote, and `--url` names another service. Stopping the command does not
+stop the run. Don't let the run itself start it: it would wait for its own end.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Completed |
+| `1` | Failed, cancelled or interrupted |
+| `2` | Needs a permission or an answer, or a cancellation is not confirmed |
+| `3` | No progress for `--stall` seconds, or `--timeout` reached |
+| `4` | The service could not be reached or refused the call |
+| `5` | Completed, but the result [needs a second look](#results-that-need-a-second-look) |
+| `130` | Stopped by you |
 
 ## Questions from agents
 
 An agent can stop and ask: OpenCode's `question` tool, and MCP servers that
 request input through elicitation, both open an OpenCode *form* and wait for it
-to be settled. Built-in agents may ask without any permission prompt, so such a
-run used to look `running` indefinitely. The service now polls forms for the
-root session and every known child, alongside permissions, and reports:
+to be settled. The service looks for such forms in the run and its subagents, and
+reports:
 
 - `status: "needs_input"`, with precedence `needs_permission` > `needs_input` >
   `running`. The run keeps its concurrency slot and profile reservation, and

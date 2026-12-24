@@ -4,7 +4,9 @@
 
 `subcontractor setup` installs a systemd service for your user. It writes
 `~/.config/systemd/user/subcontractor.service`, replaces only a file that it wrote
-itself, and never restarts the service while agents are at work.
+itself, and never restarts the service while agents are at work. The service starts when
+you log in and stops when you log out; after `loginctl enable-linger` it runs from the
+start of the computer.
 
 - **Without systemd.** Keep `subcontractor serve` running in a terminal or in a
   service manager of your own, then run `subcontractor setup` beside it: it checks
@@ -137,7 +139,7 @@ For a service you installed yourself:
 Before you go back to an older version, check that it can read what the newer one has
 saved, and restore a backup only if it cannot:
 
-- Versions before 0.8 cannot read the [catalogue mode](models.md#choosing-a-model) of
+- Versions before 0.8 cannot read the [catalogue mode](models.md#limiting-which-models-may-be-used) of
   the model settings. Switch to `allowlist` first.
 - Versions before 0.9 ignore a run's own `fallback_models`. Cancel runs that rely on
   `none`.

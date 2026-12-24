@@ -13,8 +13,7 @@ Viewing reads the controller's memory only and never contacts OpenCode, except
 when you open a subagent (its latest report and recent tool calls) or need the
 list of models.
 
-It can also act on a run, through the same code paths and profile-use fencing
-as the MCP tools:
+It can also act on a run, in the same way as the tools:
 
 - **Message** the agent: *Queue* waits for the current turn, *Steer* joins the
   turn in progress, *Interrupt* stops it and sends the message as the next
@@ -73,8 +72,9 @@ are no extra requests, and nothing is read from OpenCode's database.
   covers its whole session tree, children included. It is kept with the run and
   survives a restart.
 - **Per model.** The button with the tokens of the last hour opens a table. It
-  shows, for each model, the tokens a minute now, the busiest minute of the last hour, a bar per minute for
-  the last hour, and the totals for the last hour and the last 24 hours. A run
+  shows, for each model, the tokens a minute now, the busiest minute of the last
+  hour, a bar per minute for the last hour, and the totals for the last hour and
+  the last 24 hours. A run
   that shares a deployment's quota with others can be seen approaching its
   tokens-per-minute limit here. The change in each session's totals between
   two polls is added to the model's total for that minute (the model comes from
@@ -101,8 +101,8 @@ are no extra requests, and nothing is read from OpenCode's database.
 ## Address, sign-in and protection
 
 It is on by default at port 8095 (`--dashboard-port`, or
-`OPENCODE_SUBAGENTS_DASHBOARD_PORT`; `0` turns it off). It listens on its own port, never on the MCP
-port that tunnels and clients use, on both loopback addresses (`127.0.0.1` and,
+`OPENCODE_SUBAGENTS_DASHBOARD_PORT`; `0` turns it off). It listens on its own
+port, never on the MCP port that tunnels and clients use, on both loopback addresses (`127.0.0.1` and,
 where available, `::1`), and is served only as `http://subagents.localhost:PORT/`
 so that its cookie is not sent to other local web servers; `127.0.0.1:PORT` and
 `localhost:PORT` redirect there. The cookie is named after the port, so the
@@ -134,9 +134,11 @@ localhost:
   cross-site form or simple request can send;
 - a strict Content Security Policy allows only the dashboard's own scripts and
   styles and forbids framing; responses are `no-store` and send no referrer;
-- run content is rendered as text, never as HTML, and permission requests are
-  shown in full, with control, bidirectional and other invisible characters
-  and long runs of blank space made visible; requests keep the order they
+- what agents write is never treated as HTML: headings, lists, tables and code are
+  drawn from its Markdown, and links and images stay text;
+- permission requests are shown in full, apart from IDs that only say where in the
+  session they came from; control, bidirectional and other invisible characters
+  and long runs of blank space are made visible; requests keep the order they
   arrived in, and their buttons ignore clicks for a moment whenever one
   appears or moves.
 

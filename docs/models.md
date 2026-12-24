@@ -21,77 +21,51 @@ before you send anything confidential.
 
 ## Choosing a model
 
-New runs choose models in this order:
+A run uses the first of these that is set:
 
-1. The optional `run_agent(model="provider/model")` override.
-2. The requested primary agent profile's explicit model.
-3. The persisted default model in `list_models`.
+1. the model named in `run_agent(model="provider/model")`,
+2. the model in the agent's profile,
+3. the service's default.
 
 The preset default is `opencode-go/deepseek-v4.1-flash`, which needs an
 [OpenCode Go](https://opencode.ai/docs/console/go/) plan. Change it with
 `subcontractor setup --model provider/model`, in the dashboard's settings or with
 `configure_models(default_model=...)`.
 
-In the default `catalogue` access mode, the model may be any enabled model
-that OpenCode reports for a connected provider (its `/api/model` route only
-lists providers with working configuration), plus anything on the curated
-allowlist. A `#variant` suffix must be one the model advertises. Set
-`model_access="allowlist"` to restrict launches to the curated list; an
-allowlisted base model also approves the variants OpenCode advertises for it,
-so `provider/model` covers `provider/model#max`. A host ceiling, when
-configured, still applies in both modes; a ceiling entry for a base model also
-approves its variants. The curated allowlist remains the home
-of the default and fallback models. A policy saved by an earlier release stays
-allowlist-only (with a `warning`) until a client opts in with
-`configure_models(model_access="catalogue")`. Saving catalogue mode writes
-policy schema v2, which releases before 0.8 cannot read; switch back to
-`allowlist` before rolling back. The catalogue is the global OpenCode view:
-providers configured only in a project's `opencode.json` are not yet visible.
+**Finding one.** `find_models("kimi k3")` turns a name into the exact ID and shows
+price, context window, reasoning efforts and whether the model may be used. A price of
+0 can also mean that a subscription pays for it. `list_models(include_available=true)`
+lists them all.
 
-Use `find_models(query, provider="", limit=10)` to turn a name into an
-exact ID. Every word of the query must appear in the ID, display name or
-family; results are ranked and include display name, USD price per million
-tokens (0 can mean subscription-billed or self-hosted, not free), context
-and output limits, tool support, input modalities, reasoning variants, and
-whether the model is `allowed` (launchable now) and `allowlisted`. With no
-match, `did_you_mean` suggests close IDs. Provider settings and headers are
-never returned. Choosing a different model can change cost considerably.
+**Changing the model of a run.** `switch_agent_model(run_id, model)` applies from the
+next turn. It does not stop the present one: if that hangs, send a message with
+`delivery="interrupt"` afterwards.
 
-`list_models` reports the policy, its monotonic revision, per-provider
-model counts and `catalogue_count`. Pass `include_available=true` (optionally narrowed by
-`provider` or a substring `query`, and `detail=true` for metadata) to list
-catalogue IDs, capped at 200.
-`configure_models(add_models=[...], remove_models=[...])` edits the curated
-list in place; `configure_models(allowed_models=[...], default_model="...",
-fallback_models=["provider/other-model"],
-expected_revision=N)`
-saves a change in this deployment's **private SQLite state**; concurrent
-orchestrators should send the revision they previously read to avoid
-accidentally replacing another client's policy. Either argument may be
-omitted to preserve that part. The first allowed `fallback_models` entry is
-the model a run switches to when its provider keeps failing with transient
-errors (see [Provider errors](reliability.md#provider-errors));
-an orchestrator can also choose a different model explicitly at any time.
-No model is switched automatically for any other reason, because the original
-run may still be active.
-If the preferred model changes, the previous default becomes the first
-alternative unless the operator explicitly supplies a new fallback list.
-The new policy affects **future selections**, not the model of
-already-running sessions. For a hard organisational
-ceiling, operators can set `OPENCODE_SUBAGENTS_MODEL_CEILING` in the
-service environment. All connected MCP clients currently have equal
-administrative rights; this is a **single-trusted-operator deployment**, not
-a multi-tenant authorisation system. Configure a ceiling before offering
-this MCP to untrusted clients.
+**Fallbacks.** When a provider keeps failing or its quota is used up, a run moves on to
+the first model of `fallback_models` that can still be used (see
+[Provider errors](reliability.md#provider-errors)). Nothing else changes a run's model
+by itself.
 
-`switch_agent_model(run_id, model)` uses the verified native OpenCode v2
-`POST /api/session/{id}/model` route. It updates the existing session's
-model for future provider turns. **It neither interrupts nor automatically
-replays the current turn.** If the previous provider hangs, call
-`message_agent(..., delivery="interrupt")` to replace the stuck turn after
-switching, or cancel the old run and use `run_agent(model=...)` to start
-fresh. Treat `cancel_unconfirmed` as unresolved; do not assume the old
-agent has stopped. Changing a model can change cost and output behaviour.
+### Limiting which models may be used
+
+By default (`model_access="catalogue"`) a run may use every model of the providers that
+OpenCode is connected to. With `configure_models(model_access="allowlist")` it may use
+only the allowed ones; allowing a model includes its reasoning efforts. In both modes
+the default and the fallbacks have to be on the list.
+
+| `configure_models` | Effect |
+| --- | --- |
+| `add_models`, `remove_models` | Change the list of allowed models |
+| `allowed_models` | Replace the whole list |
+| `default_model` | Change the default. The old one becomes the first fallback unless you give `fallback_models` as well |
+| `fallback_models` | Replace the fallbacks, in order |
+| `expected_revision` | Refuse the change if somebody else has made one since you read revision N |
+
+Changes are saved and apply to new runs. Every connected client can make them. To set a
+limit that no client can change, put `OPENCODE_SUBAGENTS_MODEL_CEILING` into the
+service's environment.
+
+Providers that only a project's own `opencode.json` defines are not seen yet.
 
 ## Checking the quota first
 

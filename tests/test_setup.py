@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from subcontractor import cli, installer, opencode_binary
+from subcontractor import __version__, cli, installer, opencode_binary
 from subcontractor.installer import NO_RETENTION_FREE_MODELS, Options, SetupError
 from subcontractor.state_store import RunStore
 
@@ -64,6 +64,7 @@ class Service:
         self.running = True
         self.model_available: bool | None = True
         self.api_ok = True
+        self.version = __version__
         # Zero until somebody changes the model settings.
         self.revision = 0
         self.fallbacks: list[str] = []
@@ -86,6 +87,7 @@ class Service:
                 return {
                     "ok": True,
                     "api_ok": self.api_ok,
+                    "server_version": self.version,
                     "model": GO,
                     "model_available": self.model_available,
                     "model_policy": {
@@ -422,6 +424,30 @@ async def test_setup_never_restarts_under_active_runs(
     service.port = 8090
     await installer.set_up(_options(port=8190), lambda _line: None)
     assert '"--port" "8190"' in unit.read_text()
+
+
+@pytest.mark.asyncio
+async def test_another_model_needs_no_restart(
+    home: Path, service: Service, systemctl: list[str]
+) -> None:
+    """So it can be chosen while agents are at work."""
+    _program(home / "bin" / "opencode", "opencode v2.6.6")
+    unit = installer.unit_path()
+    unit.parent.mkdir(parents=True)
+    unit.write_text(installer.unit_text(["/subcontractor"], "/opencode", _options()))
+    service.active = [{"status": "running"}]
+    await installer.set_up(_options(model=HY4), lambda _line: None)
+    policy = service.policy()
+    assert policy is not None
+    assert policy["default_model"] == HY4
+    assert systemctl == []
+    # An upgrade or another port does need one.
+    for options in (_options(model=HY4, dashboard_port=0), _options()):
+        with pytest.raises(SetupError, match="still active"):
+            await installer.set_up(options, lambda _line: None)
+    service.version = "0.1.0"
+    with pytest.raises(SetupError, match="still active"):
+        await installer.set_up(_options(model=HY4), lambda _line: None)
 
 
 @pytest.mark.asyncio
