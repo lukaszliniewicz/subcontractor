@@ -431,21 +431,29 @@ async def test_a_slow_codex_does_not_use_up_the_time_for_opencode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OpenCode's list is complete before Codex is asked, and only once."""
+    late = [*NATIVE_MODELS, {**NATIVE_MODELS[0], "providerID": "late", "id": "model"}]
+    monkeypatch.setattr("subcontractor.controller._CATALOGUE_STEADY_S", 0.4)
+    # Codex's models must not make OpenCode's empty list look complete.
     controller, calls = _warming_controller(
-        monkeypatch, [[], NATIVE_MODELS], real_sleep=True, catalogue_settle_s=1
+        monkeypatch, [[], [], [], NATIVE_MODELS, late], real_sleep=True
     )
+    controller.catalogue_settle_s = 0
     controller.codex_enabled = True
+    controller._loading_until = {"/api/model": math.inf}
     asked: list[int] = []
 
     async def models() -> list[dict[str, Any]]:
         asked.append(len(calls))
+        await asyncio.sleep(0.6)
         return [{**NATIVE_MODELS[0], "providerID": "codex", "id": "gpt"}]
 
     monkeypatch.setattr(controller._codex, "models", models)
-    catalogue = await controller.model_catalogue()
-    assert asked == [2]
-    assert {DEEPSEEK, "codex/gpt"} <= set(catalogue)
-    assert controller.catalogue_missing_providers == ()
+    catalogue = await controller.catalogue_with("late/model")
+    assert asked == [5]
+    assert {DEEPSEEK, "late/model", "codex/gpt"} <= set(catalogue)
+    # Codex's own are not waited for by asking OpenCode.
+    assert "codex/gpt" in await controller.catalogue_with("codex/gpt")
+    assert len(calls) == 5
 
 
 @pytest.mark.asyncio

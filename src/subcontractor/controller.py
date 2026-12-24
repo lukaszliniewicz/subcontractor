@@ -6571,8 +6571,14 @@ class OpenCodeController:
         async with self._catalogue_lock:
             return await self._settle_model_records()
 
-    async def _settle_model_records(self) -> list[dict[str, Any]]:
-        """Re-read until curated providers load; wait at most once per gap."""
+    async def _settle_model_records(
+        self, wanted: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Re-read until curated providers load; wait at most once per gap.
+
+        While OpenCode may still be loading, also wait for the ``wanted`` model,
+        unless models have come in and no more are added.
+        """
         # A gap that already outlasted the deadline is likely a disconnected
         # provider: read once instead of waiting again until the brief TTL ends.
         recent_gap = (
@@ -6584,11 +6590,22 @@ class OpenCodeController:
         expected = {model.partition("/")[0] for model in self.model_policy.allowed} - {
             CODEX_PROVIDER
         }
+        known: set[str] = set()
+        grew_at = 0.0
         while True:
             records, catalogue = _model_records(await self._read_list(_MODELS_PATH))
+            now = time.monotonic()
+            if known != set(catalogue):
+                known, grew_at = set(catalogue), now
             loaded = {model.partition("/")[0] for model in catalogue}
             missing = tuple(sorted(expected - loaded))
-            if not missing or time.monotonic() >= deadline:
+            late = (
+                wanted is not None
+                and wanted not in catalogue
+                and self._may_be_loading(_MODELS_PATH)
+                and not (known and now - grew_at >= _CATALOGUE_STEADY_S)
+            )
+            if not late and (not missing or now >= deadline):
                 break
             await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
         # Only now: a slow Codex would use up the time meant for OpenCode.
@@ -6698,18 +6715,11 @@ class OpenCodeController:
     async def catalogue_with(self, model: str) -> dict[str, frozenset[str]]:
         """OpenCode's models; while it loads them, wait for ``model`` to appear."""
         base = model.partition("#")[0]
-        known: set[str] = set()
-        grew_at = 0.0
-        while True:
-            catalogue = await self.model_catalogue()
-            now = time.monotonic()
-            if known != set(catalogue):
-                known, grew_at = set(catalogue), now
-            steady = known and now - grew_at >= _CATALOGUE_STEADY_S
-            if base in catalogue or steady or not self._may_be_loading(_MODELS_PATH):
-                return catalogue
-            await asyncio.sleep(_CATALOGUE_SETTLE_POLL_S)
-            self._catalogue_expires_at = 0.0
+        if not is_codex_model(base) and self._may_be_loading(_MODELS_PATH):
+            async with self._catalogue_lock:
+                if self._catalogue is None or base not in self._catalogue:
+                    await self._settle_model_records(base)
+        return await self.model_catalogue()
 
     async def set_default_model(self, value: object) -> dict[str, Any]:
         """Make ``value`` the model of new runs that name none."""
