@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from controller import OpenCodeController
-from model_policy import ModelPolicy
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController
+from subcontractor.model_policy import ModelPolicy
+from subcontractor.state_store import RunStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -276,7 +276,7 @@ def _warming_controller(
 
     monkeypatch.setattr(controller, "_request", request)
     if not real_sleep:
-        monkeypatch.setattr("controller.asyncio.sleep", no_sleep)
+        monkeypatch.setattr("subcontractor.controller.asyncio.sleep", no_sleep)
     return controller, calls
 
 

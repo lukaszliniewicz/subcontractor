@@ -15,11 +15,15 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-import dashboard
-from controller import OpenCodeController, RunState, _pending_input
-from dashboard import LoginKeeper, build_dashboard_app, session_cookie_name
-from operations import DEFAULT_DISMISS_MESSAGE, RunOperations
-from profile_store import ProfileStore
+from subcontractor import dashboard
+from subcontractor.controller import OpenCodeController, RunState, _pending_input
+from subcontractor.dashboard import (
+    LoginKeeper,
+    build_dashboard_app,
+    session_cookie_name,
+)
+from subcontractor.operations import DEFAULT_DISMISS_MESSAGE, RunOperations
+from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -206,7 +210,7 @@ async def _signed_in_client(
 def _bind_server(
     monkeypatch: pytest.MonkeyPatch, controller: OpenCodeController, tmp_path: Path
 ) -> Any:  # noqa: ANN401 - the server module
-    import server  # noqa: PLC0415 - import after the hermetic environment
+    from subcontractor import server  # noqa: PLC0415 - import after the hermetic environment
 
     monkeypatch.setattr(server, "controller", controller)
     monkeypatch.setattr(server, "PROFILE_STORE", ProfileStore(tmp_path / "profiles"))

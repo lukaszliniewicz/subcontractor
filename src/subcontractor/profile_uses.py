@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from profile_store import ProfileStore
+    from subcontractor.profile_store import ProfileStore
 
 _MIN_RELEASE_REASON = 20
 _MAX_RELEASE_REASON = 1000

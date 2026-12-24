@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 
-from controller import OpenCodeController, RunState
-from state_store import RunStore
-from usage import UsageLedger, cost_status, parse_session_usage, run_sums
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.state_store import RunStore
+from subcontractor.usage import UsageLedger, cost_status, parse_session_usage, run_sums
 
 AZURE = "azure-foundry/deepseek-v4.1-flash-1017"
 GO = "opencode-go/subq-savant-1.4-free"

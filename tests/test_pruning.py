@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, cast
 import httpx
 import pytest
 
-from controller import OpenCodeController, RunPhase, RunState
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController, RunPhase, RunState
+from subcontractor.state_store import RunStore
 
 if TYPE_CHECKING:
     from pathlib import Path

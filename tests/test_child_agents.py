@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from child_agents import (
+from subcontractor.child_agents import (
     ChildInfo,
     child_depths,
     child_status,
@@ -20,10 +20,10 @@ from child_agents import (
     saved_child_info,
     subagent_rules,
 )
-from controller import OpenCodeController, RunState
-from operations import RunOperations
-from profile_store import ProfileStore
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.operations import RunOperations
+from subcontractor.profile_store import ProfileStore
+from subcontractor.state_store import RunStore
 from tests.test_dashboard import _app, _client, _keeper, _login
 from tests.test_opencode_pruning import _old_run
 
@@ -385,7 +385,7 @@ async def test_run_agent_sends_subagent_rules_with_the_new_session(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """run_agent's setting reaches session creation and the run's snapshot."""
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = OpenCodeController(
         "opencode", "provider/model", state_path=tmp_path / "state" / "runs.db"
@@ -456,7 +456,7 @@ async def _launch_profile(
     subagents: str = "inherit",
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Launch a managed profile through run_agent and return what reached OpenCode."""
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     profiles = ProfileStore(tmp_path / "profiles")
     profiles.create("probe", "Probe", "Follow the request", read_only=read_only)
@@ -715,7 +715,7 @@ async def test_a_slow_opencode_deletion_says_to_repeat_it(
         await asyncio.sleep(5)
         return True
 
-    monkeypatch.setattr("controller._PRUNE_OPENCODE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr("subcontractor.controller._PRUNE_OPENCODE_TIMEOUT_S", 0.05)
     monkeypatch.setattr(c, "_prune_opencode_verified", slow)
     result = await c.delete_run(run.run_id)
     assert result["ok"] is False

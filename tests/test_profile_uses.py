@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from controller import OpenCodeController, RunState
-from profile_store import ProfileStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -48,7 +48,7 @@ def test_crashed_process_leaves_an_explicit_uncertain_reservation(
     script = """
 import os,sys
 from pathlib import Path
-from profile_store import ProfileStore
+from subcontractor.profile_store import ProfileStore
 store=ProfileStore(Path(sys.argv[1]))
 entry=store.reserve_use('agent')
 assert entry is not None
@@ -140,7 +140,7 @@ def test_update_refuses_to_clobber_used_profile_in_a_separate_process(
     child = """
 import sys
 from pathlib import Path
-from profile_store import ProfileStore
+from subcontractor.profile_store import ProfileStore
 store=ProfileStore(Path(sys.argv[1]))
 reservation=store.reserve_use('agent')
 assert reservation is not None
@@ -193,7 +193,7 @@ def test_unknown_managed_name_does_not_create_a_reservation(tmp_path: Path) -> N
 
 def test_reconcile_only_provably_terminal_durable_runs(tmp_path: Path) -> None:
     """Recover a crash between durable completion and reservation release."""
-    from state_store import RunStore  # noqa: PLC0415 - isolated persistence fixture
+    from subcontractor.state_store import RunStore  # noqa: PLC0415 - isolated persistence fixture
 
     store = ProfileStore(tmp_path / "reconcile")
     store.create("reviewer", "Review", "Read-only")
@@ -239,7 +239,7 @@ def test_reconcile_rejects_mismatched_session_and_failed_prompt(
     tmp_path: Path,
 ) -> None:
     """A forged terminal row or ambiguous initial prompt cannot free a lease."""
-    from state_store import RunStore  # noqa: PLC0415
+    from subcontractor.state_store import RunStore  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "mismatch")
     store.create("reviewer", "Review", "Read-only")
@@ -280,7 +280,7 @@ async def test_resumed_message_reacquires_a_cross_deployment_reservation(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -347,7 +347,7 @@ async def test_deleted_managed_profile_cannot_be_resumed(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -378,7 +378,7 @@ async def test_mixed_version_rollout_gate_disables_all_profile_mutations(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("protected", "Protected", "Leave alone")
@@ -413,7 +413,7 @@ async def test_pre_dispatch_connection_error_releases_reservation(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     profiles = ProfileStore(tmp_path / "profiles")
     profiles.create("reviewer", "Review", "No edits")
@@ -450,7 +450,7 @@ def test_host_gated_administrative_release_is_audited_and_requires_dead_owner(
     script = """
 import os,sys
 from pathlib import Path
-from profile_store import ProfileStore
+from subcontractor.profile_store import ProfileStore
 p=ProfileStore(Path(sys.argv[1]))
 r=p.reserve_use('reviewer')
 assert r is not None
@@ -523,7 +523,7 @@ async def test_administrative_mcp_tool_is_disabled_by_default(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     profiles = ProfileStore(tmp_path / "profile")
     monkeypatch.setattr(server, "PROFILE_STORE", profiles)
@@ -637,7 +637,7 @@ async def test_host_enabled_admin_release_tool_records_durable_audit(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     folder = tmp_path / "admin-mcp"
     store = ProfileStore(folder)
@@ -645,7 +645,7 @@ async def test_host_enabled_admin_release_tool_records_durable_audit(
     script = """
 import os,sys
 from pathlib import Path
-from profile_store import ProfileStore
+from subcontractor.profile_store import ProfileStore
 p=ProfileStore(Path(sys.argv[1]))
 r=p.reserve_use('reviewer')
 assert r is not None
@@ -716,7 +716,7 @@ def test_profile_lock_contention_is_bounded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A stuck cooperating deployment must not block all profile tools forever."""
-    import profile_store as module  # noqa: PLC0415
+    from subcontractor import profile_store as module  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "timed-lock")
     store.create("reader", "Read", "Read-only")
@@ -819,7 +819,7 @@ def test_terminal_native_failure_recovers_after_crash_before_release(
     tmp_path: Path,
 ) -> None:
     """Exact saved native-failure evidence can clear a stranded reservation."""
-    from state_store import RunStore  # noqa: PLC0415
+    from subcontractor.state_store import RunStore  # noqa: PLC0415
 
     profiles = ProfileStore(tmp_path / "failed-recovery")
     profiles.create("reviewer", "Reviewer", "Read-only")

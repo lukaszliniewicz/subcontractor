@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from codex_client import CodexClient, CodexError
+from subcontractor.codex_client import CodexClient, CodexError
 
 if TYPE_CHECKING:
     from collections.abc import Iterable

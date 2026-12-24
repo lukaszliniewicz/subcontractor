@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 import pytest
 
-from controller import OpenCodeController
+from subcontractor.controller import OpenCodeController
 from tests.test_two_client_http import call_tool
 
 if TYPE_CHECKING:
@@ -37,7 +37,7 @@ async def test_two_clients_with_real_opencode(
     workdir = tmp_path / "workspace"
     await asyncio.to_thread(workdir.mkdir)
     monkeypatch.setenv("OPENCODE_SUBAGENTS_STATE_PATH", str(state_path))
-    server = importlib.import_module("server")
+    server = importlib.import_module("subcontractor.server")
     real = OpenCodeController(
         server.OPENCODE_BIN,
         server.PINNED_MODEL,

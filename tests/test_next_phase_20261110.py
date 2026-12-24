@@ -12,8 +12,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController, RunState
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.state_store import RunStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -138,7 +138,7 @@ async def test_cancel_timeout_still_attempts_backend_interrupt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Even when an in-flight POST stalls, cancellation must attempt an interrupt."""
-    import controller  # noqa: PLC0415
+    from subcontractor import controller  # noqa: PLC0415
 
     monkeypatch.setattr(controller, "_CONTROL_DRAIN_TIMEOUT_S", 0.02, raising=False)
     c = OpenCodeController("opencode", "provider/model")
@@ -385,7 +385,8 @@ def test_state_db_refuses_second_writer_process(tmp_path: Path) -> None:
     # Same-process restoration is intentional in the existing unit suite.
     assert RunStore(db).load_all()[0]["run_id"] == "test_lock"
     program = (
-        "import sys; from pathlib import Path; from state_store import RunStore; "
+        "import sys; from pathlib import Path; "
+        "from subcontractor.state_store import RunStore; "
         "RunStore(Path(sys.argv[1]))"
     )
     result = subprocess.run(  # noqa: S603 - fixed Python executable and test code

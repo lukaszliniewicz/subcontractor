@@ -27,15 +27,15 @@ import httpx
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 
-from child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
-from codex_backend import is_codex_model
-from controller import OpenCodeController, RunPhase, WaitUntil
-from dashboard import RunningDashboard, start_dashboard
-from model_policy import validate_model
-from operations import RunOperations
-from profile_rules import mcp_servers, shares_prefix
-from profile_store import ProfileStore
-from quota import QuotaUnavailableError, QuotaWindow, quota_report
+from subcontractor.child_agents import READ_ONLY_SUBAGENTS, normalise_subagents
+from subcontractor.codex_backend import is_codex_model
+from subcontractor.controller import OpenCodeController, RunPhase, WaitUntil
+from subcontractor.dashboard import RunningDashboard, start_dashboard
+from subcontractor.model_policy import validate_model
+from subcontractor.operations import RunOperations
+from subcontractor.profile_rules import mcp_servers, shares_prefix
+from subcontractor.profile_store import ProfileStore
+from subcontractor.quota import QuotaUnavailableError, QuotaWindow, quota_report
 
 if TYPE_CHECKING:
     import socket

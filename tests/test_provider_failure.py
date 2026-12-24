@@ -14,8 +14,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-import controller as controller_module
-from controller import (
+from subcontractor import controller as controller_module
+from subcontractor.controller import (
     OpenCodeController,
     RunState,
     _latest_turn_error,
@@ -850,7 +850,7 @@ async def test_run_agent_gives_the_run_its_own_chain(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """fallback_models on run_agent reaches the run, and none disables it."""
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = OpenCodeController(
         "opencode",
@@ -950,7 +950,7 @@ async def test_a_switch_that_may_have_happened_uses_the_budget(
 @pytest.mark.asyncio
 async def test_a_runs_chain_must_name_allowed_models(tmp_path: Path) -> None:
     """run_agent's fallback_models are parsed and checked against the policy."""
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     assert server._parse_fallbacks(None) is None
     assert server._parse_fallbacks(" none ") == ()

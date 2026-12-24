@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController, RunState
-from profile_store import ProfileStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -47,7 +47,7 @@ async def test_accepted_prompt_does_not_release_on_previous_turn_idle(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review profile", "Read source; do not modify")
@@ -168,7 +168,7 @@ async def test_new_user_with_old_idle_does_not_confirm_resumed_turn(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "No edits")
@@ -283,7 +283,7 @@ async def test_second_queued_prompt_cannot_be_completed_by_first_turn_idle(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -391,7 +391,7 @@ async def test_poll_overlapping_prompt_request_cannot_acknowledge_old_idle(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -500,7 +500,7 @@ async def test_definitively_unconnected_prompt_restores_previous_completion(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -539,7 +539,7 @@ async def test_ambiguous_prompt_error_requires_fresh_native_completion(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -635,7 +635,7 @@ async def test_permission_reply_requires_idle_newer_than_reply_attempt(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -729,7 +729,7 @@ async def test_unconnected_permission_reply_restores_prior_fence(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -798,7 +798,7 @@ async def test_ambiguous_permission_reply_recovers_on_new_native_idle(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -900,7 +900,7 @@ async def test_cancelled_permission_reply_keeps_uncertain_native_lease(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")
@@ -967,7 +967,7 @@ async def test_native_accepted_user_id_is_authoritative_over_admission_time(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.sqlite3")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     store = ProfileStore(tmp_path / "profiles")
     store.create("reviewer", "Review", "Read-only")

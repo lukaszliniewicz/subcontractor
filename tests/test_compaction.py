@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import controller as controller_module
-from controller import (
+from subcontractor import controller as controller_module
+from subcontractor.controller import (
     COMPACTION_OPENCODE,
     COMPACTION_SESSION,
     OpenCodeController,

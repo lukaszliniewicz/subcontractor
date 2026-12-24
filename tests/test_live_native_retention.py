@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 
-from controller import OpenCodeController, RunState
-from state_store import RunStore
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.state_store import RunStore
 from tests.opencode_binary import opencode_binary
 
 if TYPE_CHECKING:

@@ -10,9 +10,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from controller import MAX_RUN_LIMIT, OpenCodeController
-from operations import RunOperations
-from profile_store import ProfileStore
+from subcontractor.controller import MAX_RUN_LIMIT, OpenCodeController
+from subcontractor.operations import RunOperations
+from subcontractor.profile_store import ProfileStore
 from tests.test_dashboard import _app, _client, _control_headers, _keeper, _login
 
 if TYPE_CHECKING:
@@ -102,7 +102,7 @@ async def test_configure_service_reads_and_sets_the_limit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The MCP tool reads with no arguments and saves a new limit."""
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = _controller(tmp_path)
     monkeypatch.setattr(server, "controller", controller)
@@ -120,7 +120,7 @@ async def test_open_dashboard_returns_a_working_single_use_link(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The tool's link signs a browser in once; with no dashboard it explains."""
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     monkeypatch.setattr(server, "_dashboard", None)
     off = json.loads(await server.open_dashboard())

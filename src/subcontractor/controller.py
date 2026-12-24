@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
 
 import httpx
 
-from child_agents import (
+from subcontractor.child_agents import (
     ChildInfo,
     SubagentSetting,
     child_depths,
@@ -35,7 +35,7 @@ from child_agents import (
     subagent_rules,
     subagents_payload,
 )
-from codex_backend import (
+from subcontractor.codex_backend import (
     CODEX_AGENTS,
     CODEX_PROVIDER,
     CODEX_SUBAGENT_SETTINGS,
@@ -46,9 +46,9 @@ from codex_backend import (
     is_codex_session,
     is_installed,
 )
-from codex_client import CodexError
-from model_policy import ModelPolicy, model_body, validate_model
-from observability import (
+from subcontractor.codex_client import CodexError
+from subcontractor.model_policy import ModelPolicy, model_body, validate_model
+from subcontractor.observability import (
     CapacityObservation,
     ChildObservation,
     Observation,
@@ -57,17 +57,17 @@ from observability import (
     RunObservation,
     ServiceObservation,
 )
-from quota import (
+from subcontractor.quota import (
     QuotaUnavailableError,
     QuotaWindow,
     read_codex_quota,
     read_go_quota,
 )
-from state_store import RunStore
-from usage import Sums, UsageLedger, parse_session_usage, run_sums
+from subcontractor.state_store import RunStore
+from subcontractor.usage import Sums, UsageLedger, parse_session_usage, run_sums
 
 if TYPE_CHECKING:
-    from profile_uses import ProfileUse
+    from subcontractor.profile_uses import ProfileUse
 
 Delivery = Literal["steer", "queue", "interrupt"]
 PromptDelivery = Literal["steer", "queue"]

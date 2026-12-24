@@ -16,9 +16,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController
-from profile_rules import normalise_mcp, permission_rules
-from profile_store import ProfileStore
+from subcontractor.controller import OpenCodeController
+from subcontractor.profile_rules import normalise_mcp, permission_rules
+from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -42,7 +42,7 @@ _OLD_RULES = """permissions:
 @pytest.fixture
 def server() -> ModuleType:
     """The server module, imported once the test's environment is in place."""
-    return importlib.import_module("server")
+    return importlib.import_module("subcontractor.server")
 
 
 def _effect(document: str, action: str, resource: str = "*") -> str:

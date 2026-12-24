@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 import pytest
 
-from controller import _free_port
+from subcontractor.controller import _free_port
 from tests.test_two_client_http import call_tool
 
 if TYPE_CHECKING:
@@ -29,7 +29,8 @@ async def _launch(
     """Start a disposable MCP service in its own Unix process group."""
     return await asyncio.create_subprocess_exec(
         sys.executable,
-        str(repo / "server.py"),
+        "-m",
+        "subcontractor.server",
         "--transport",
         "streamable-http",
         "--host",

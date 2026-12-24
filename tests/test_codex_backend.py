@@ -16,10 +16,9 @@ import httpx
 import pytest
 import pytest_asyncio
 
-import codex_backend
-import codex_client
-import controller as controller_module
-from controller import OpenCodeController, RunState
+from subcontractor import codex_backend, codex_client
+from subcontractor import controller as controller_module
+from subcontractor.controller import OpenCodeController, RunState
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -764,7 +763,7 @@ async def test_an_effort_must_be_one_codex_offers(lab: Lab) -> None:
 
 @pytest.mark.asyncio
 async def test_codexs_quota(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = await lab.controller()
     controller.model_policy.fallbacks = (OPENCODE_MODEL,)

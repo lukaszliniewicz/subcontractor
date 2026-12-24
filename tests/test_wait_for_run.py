@@ -11,7 +11,7 @@ import pytest
 from mcp import Client
 from mcp.types import CallToolResult, TextContent
 
-import wait_for_run
+from subcontractor import wait_for_run
 
 
 def _result(status: str, cursor: int) -> CallToolResult:

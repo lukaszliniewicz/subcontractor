@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 import httpx
 import pytest
 
-from controller import OpenCodeController, RunState
+from subcontractor.controller import OpenCodeController, RunState
 
 
 class FakeResponse:

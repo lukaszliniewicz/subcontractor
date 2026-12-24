@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING, cast
 import httpx
 import pytest
 
-import controller as controller_module
-from controller import OpenCodeController, RunState
-from operations import RunOperations
-from profile_store import ProfileStore
+from subcontractor import controller as controller_module
+from subcontractor.controller import OpenCodeController, RunState
+from subcontractor.operations import RunOperations
+from subcontractor.profile_store import ProfileStore
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -41,7 +41,7 @@ async def test_invalid_delivery_differs_nowhere_between_layer_and_tool(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = OpenCodeController("opencode", "provider/model")
     operations = RunOperations(controller, ProfileStore(tmp_path / "profiles"))
@@ -130,7 +130,7 @@ async def test_mcp_tool_binds_operations_from_current_module_globals(
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "module" / "runs.db")
     )
-    import server  # noqa: PLC0415
+    from subcontractor import server  # noqa: PLC0415
 
     controller = OpenCodeController("opencode", "provider/model")
     run = RunState("run_live", "ses_live", tmp_path, "plan")

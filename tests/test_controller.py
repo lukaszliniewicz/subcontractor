@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from controller import (
+from subcontractor.controller import (
     OpenCodeController,
     RunState,
     _assistant_text_from_messages,

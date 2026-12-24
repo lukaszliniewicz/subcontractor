@@ -13,10 +13,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from controller import OpenCodeController, RunState
+from subcontractor.controller import OpenCodeController, RunState
 
 if TYPE_CHECKING:
-    from controller import RunPhase
+    from subcontractor.controller import RunPhase
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:  # noqa: AN
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "state" / "runs.sqlite3")
     )
-    server = importlib.import_module("server")
+    server = importlib.import_module("subcontractor.server")
     monkeypatch.setattr(server, "OPENCODE_AGENT_DIRS", (tmp_path / "no-agents",))
     monkeypatch.setattr(server, "OPENCODE_CONFIG", tmp_path / "no-config.json")
     monkeypatch.setattr(server, "OPENCODE_CONFIG_JSONC", tmp_path / "no-config.jsonc")

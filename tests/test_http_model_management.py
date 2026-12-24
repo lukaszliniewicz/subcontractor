@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from controller import OpenCodeController
-from profile_store import ProfileStore
+from subcontractor.controller import OpenCodeController
+from subcontractor.profile_store import ProfileStore
 from tests.test_two_client_http import ApiReply, call_tool
 
 if TYPE_CHECKING:
@@ -34,7 +34,7 @@ async def test_two_clients_choose_models_manage_profiles_and_detect_races(  # no
     monkeypatch.setenv(
         "OPENCODE_SUBAGENTS_STATE_PATH", str(tmp_path / "mock" / "server.db")
     )
-    server = importlib.import_module("server")
+    server = importlib.import_module("subcontractor.server")
     controller = OpenCodeController(
         "opencode",
         deepseek,

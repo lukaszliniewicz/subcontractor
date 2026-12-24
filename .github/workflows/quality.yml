@@ -43,4 +43,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npx --yes @biomejs/biome@2.6.5 ci dashboard_static
+      - run: npx --yes @biomejs/biome@2.6.5 ci src/subcontractor/dashboard_static
